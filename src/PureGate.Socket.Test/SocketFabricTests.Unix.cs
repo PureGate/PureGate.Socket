@@ -65,7 +65,8 @@ public sealed partial class SocketFabricTests
     using var owner = NewUnixSocket();
     owner.Bind(path.EndPoint);
     await using var listener = new SocketListener();
-    Assert.Throws<ArgumentException>(() => listener.StartFromListenerAsync(owner, null).GetAwaiter().GetResult());
+    Assert.That(() => listener.StartFromListenerAsync(owner, null).GetAwaiter().GetResult(),
+        Throws.TypeOf<ArgumentException>());
     owner.Listen(8);
     var descriptor = DuplicateUnixDescriptor(owner.SafeHandle);
     if (descriptor < 0)
@@ -188,7 +189,8 @@ public sealed partial class SocketFabricTests
     var received = new SafeFileHandle[1];
     var data = new byte[1];
     Assert.That(LinuxUnixSocket.TrySend(sender, data, [source, source, source], out _), Is.True);
-    Assert.Throws<IOException>(() => LinuxUnixSocket.TryReceive(receiver, data, received, out _, out _));
+    Assert.That(() => LinuxUnixSocket.TryReceive(receiver, data, received, out _, out _),
+        Throws.TypeOf<IOException>());
     Assert.That(received[0], Is.Null);
     var remaining = Directory.EnumerateFiles("/proc/self/fd")
         .Count(fd => new FileInfo(fd).LinkTarget == filePath);
