@@ -22,6 +22,14 @@ public interface ISocketObserver
   {
   }
 
+  /// <summary>Reports peer accept failures on listeners with non-IP endpoints.</summary>
+  void PeerAcceptFailed(EndPoint remoteEndPoint, Exception exception) =>
+      PeerAcceptFailed(remoteEndPoint as IPEndPoint, exception);
+
+  /// <summary>Reports accept failures on listeners with non-IP endpoints.</summary>
+  void ListenerAcceptFailed(EndPoint localEndPoint, Exception exception) =>
+      ListenerAcceptFailed(localEndPoint as IPEndPoint, exception);
+
   void ClientConnectStarted(EndPoint remoteEndPoint)
   {
   }

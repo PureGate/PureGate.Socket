@@ -40,6 +40,18 @@ public sealed class CompositeSocketObserver : ISocketObserver
       Try(() => observer.ListenerAcceptFailed(localEndPoint, exception));
   }
 
+  public void PeerAcceptFailed(EndPoint remoteEndPoint, Exception exception)
+  {
+    foreach (var observer in Observers)
+      Try(() => observer.PeerAcceptFailed(remoteEndPoint, exception));
+  }
+
+  public void ListenerAcceptFailed(EndPoint localEndPoint, Exception exception)
+  {
+    foreach (var observer in Observers)
+      Try(() => observer.ListenerAcceptFailed(localEndPoint, exception));
+  }
+
   public void ClientConnectStarted(EndPoint remoteEndPoint)
   {
     foreach (var observer in Observers)

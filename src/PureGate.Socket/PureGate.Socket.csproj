@@ -6,6 +6,7 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- The older frameworks are targeted on purpose for consumers still on them; no end-of-support warning. -->
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>
@@ -32,8 +33,8 @@
   <!-- Package. Version and the shared metadata are in Directory.Build.props. -->
   <PropertyGroup>
     <PackageId>PureGate.Socket</PackageId>
-    <Description>A dependency-free TCP messaging fabric for .NET: multiplexed request/response, events, batches and pull streams over framed TCP, with credit-based flow control, per-connection memory budgets, HMAC and TLS authentication, and System.Diagnostics.Metrics.</Description>
-    <PackageTags>tcp;socket;rpc;messaging;streaming;networking;flow-control</PackageTags>
+    <Description>A dependency-free messaging fabric for .NET over TCP and Unix domain sockets, with multiplexed requests, events, batches and pull streams, credit-based flow control, authentication and metrics.</Description>
+    <PackageTags>tcp;socket;unix-domain-socket;ipc;rpc;messaging;streaming;networking;flow-control</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 

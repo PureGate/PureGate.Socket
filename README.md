@@ -4,7 +4,7 @@
 [![CI](https://github.com/PureGate/PureGate.Socket/actions/workflows/ci.yml/badge.svg)](https://github.com/PureGate/PureGate.Socket/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/PureGate/PureGate.Socket/blob/main/LICENSE)
 
-A fast, dependency-free messaging layer for long-lived TCP connections between .NET services.
+A fast, dependency-free messaging layer for long-lived TCP and Unix domain connections between .NET services.
 
 PureGate.Socket gives two processes one connection that both of them can use: either side can call the other, send it events, or stream data to it. Every message is framed, multiplexed and flow-controlled, so many concurrent calls share one socket without blocking each other or overrunning the receiver. There's no HTTP, no code generation and no runtime dependency beyond .NET itself.
 
@@ -33,7 +33,7 @@ Everything two .NET services need to talk over one long-lived connection, in a s
 **When things fail**
 - Deadlines travel with the request, and cancelling a call cancels the remote handler
 - Half-open connections detected in seconds
-- A client that reconnects on its own, by address or host name
+- A client that reconnects on its own, by IP address, host name, or Unix socket path
 - Idempotent retries that the server runs once
 
 **Security**
@@ -57,7 +57,7 @@ Everything two .NET services need to talk over one long-lived connection, in a s
 |                                | PureGate.Socket        | gRPC                               | SignalR                  | StreamJsonRpc                |
 |--------------------------------|------------------------|------------------------------------|--------------------------|------------------------------|
 | Either side can call the other | ✓                      | Through streams only               | ✓                        | ✓                            |
-| Hosting                        | Any process, plain TCP | ASP.NET Core, HTTP/2               | ASP.NET Core, WebSockets | Any stream                   |
+| Hosting                        | Any process, TCP or Unix sockets | ASP.NET Core, HTTP/2               | ASP.NET Core, WebSockets | Any stream                   |
 | Contract                       | Plain C# types         | `.proto` files and code generation | Hub methods              | Interfaces or method names   |
 | Runtime dependencies           | None                   | gRPC, Protobuf, ASP.NET Core       | ASP.NET Core             | Several packages             |
 
@@ -115,6 +115,34 @@ sealed class GreeterHandler : ISocketPeerHandler
 Messages are JSON by default. Use `RawSocketMessageCodec` to send bytes as they are, or implement your own `ISocketMessageCodec`.
 
 ## Guide
+
+### Unix domain sockets
+
+Use a `UnixDomainSocketEndPoint` from `System.Net.Sockets` on both sides. Use an absolute path in a directory
+with access appropriate to your service.
+
+```csharp
+var endpoint = new UnixDomainSocketEndPoint("/run/my-service/rpc.sock");
+await using var listener = new SocketListener(serverOptions);
+await listener.StartAsync(endpoint, handler);
+await using var client = new SocketClient(endpoint, handler: null, options: clientOptions);
+```
+
+Read the listener address through `LocalEndPoint`. The listener uses .NET's normal socket-path cleanup
+for paths it binds. If a path already exists, binding fails and the service owner can handle recovery.
+With socket activation, pass the already-listening `Socket` to `StartFromListenerAsync`. The listener
+takes ownership on success. Whoever supplied the socket controls how its pathname is managed.
+
+On Linux, pass a `UnixPeerAuthentication` policy to the listener or connector constructor to require
+kernel credentials. With `SocketClient`, set `SocketClientOptions.UnixPeerAuthentication`. Set
+`IncludeSupplementaryGroups` if you need them and use `AuthorizePeerAsync` to
+check the kernel identity against the protocol node ID. After the handshake, handlers and authorizers can
+read the snapshot from `SocketPeer.UnixPeerCredentials`.
+
+For applications with their own wire format, `PureGate.Socket.Linux.LinuxUnixSocket.TrySend` and
+`TryReceive` offer nonblocking `SCM_RIGHTS` file descriptor passing. Use them on sockets whose reads
+and writes your application owns. After a positive partial send, send the remaining payload without
+descriptors. Dispose the received handles when you finish with them.
 
 ### Events
 
@@ -296,7 +324,7 @@ Every limit is an option on `SocketFabricOptions`.
 | `StreamWindowBytes` | 1 MB | Unread data per stream, growing up to `MaxStreamWindowBytes` (64 MB) |
 | `HeartbeatInterval` / `IdleTimeout` | 15 s / 45 s | Detection of dead connections |
 | `MaxPendingHandshakes` / `MaxConnections` | 256 / unlimited | What a listener admits |
-| `SocketBufferBytes` | 1 MB on Windows, system default elsewhere | Kernel send and receive buffers per connection |
+| `SocketBufferBytes` | 1 MB on Windows, system default elsewhere | Kernel buffers for TCP sockets created by the library |
 
 ## Documentation
 

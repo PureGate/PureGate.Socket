@@ -3,55 +3,76 @@ using System.Net;
 using System.Net.Sockets;
 using PureGate.Socket.Framing;
 using PureGate.Socket.Handling;
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 using PureGate.Socket.Serialization;
 
 namespace PureGate.Socket.Transport;
 
-public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncDisposable
+public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthentication unixPeerAuthentication) : IAsyncDisposable
 {
   readonly SocketFabricOptions Options = (options ?? new SocketFabricOptions()).Normalize();
   readonly List<SocketPeer> Peers = [];
   readonly List<Task> PeerTasks = [];
   readonly Lock Sync = new();
   System.Net.Sockets.Socket Listener;
-  IPEndPoint BoundEndPoint;
+  EndPoint BoundEndPoint;
   CancellationTokenSource Lifetime;
   Task AcceptTask;
   int PendingHandshakes;
   bool Disposed;
 
+  public SocketListener(SocketFabricOptions options = null) : this(options, null)
+  {
+  }
+
   // The bound endpoint, with the port the system chose when port 0 was asked for. Null before Bind; still
   // reported after DisposeAsync.
-  public IPEndPoint EndPoint => BoundEndPoint;
+  public IPEndPoint EndPoint => BoundEndPoint as IPEndPoint;
+
+  /// <summary>The bound IP or Unix domain endpoint. Available after binding and after disposal.</summary>
+  public EndPoint LocalEndPoint => BoundEndPoint;
 
   // Reserves the endpoint without accepting anything: until StartAsync, connection attempts are refused at
   // once, so a caller learns the port (and can tell others about it) before it serves.
-  public void Bind(IPEndPoint endpoint)
+  public void Bind(IPEndPoint endpoint) => Bind((EndPoint)endpoint);
+
+  /// <summary>Reserves an IP or Unix domain endpoint without listening for connections.</summary>
+  public void Bind(EndPoint endpoint)
   {
     ArgumentNullException.ThrowIfNull(endpoint);
     lock (Sync)
     {
-      if (Disposed)
-        throw new ObjectDisposedException(nameof(SocketListener));
-      if (Listener is not null)
-        throw new InvalidOperationException("Socket listener is already bound.");
+      EnsureUnbound();
+      Listener = BindSocket(endpoint);
+    }
+  }
 
-      var listener = new System.Net.Sockets.Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-      try
-      {
-        // Accepted connections inherit these, from before they are established.
+  System.Net.Sockets.Socket BindSocket(EndPoint endpoint)
+  {
+    var protocol = endpoint switch
+    {
+      IPEndPoint => ProtocolType.Tcp,
+      UnixDomainSocketEndPoint => ProtocolType.Unspecified,
+      _ => throw new ArgumentException("Only IP and Unix domain endpoints are supported.", nameof(endpoint))
+    };
+    if (unixPeerAuthentication is not null)
+      UnixPeerAuthentication.Validate(endpoint.AddressFamily);
+
+    var listener = new System.Net.Sockets.Socket(endpoint.AddressFamily, SocketType.Stream, protocol);
+    try
+    {
+      // TCP connections inherit these before they are established.
+      if (protocol == ProtocolType.Tcp)
         SocketPeer.ApplySocketBuffers(listener, Options.SocketBufferBytes);
-        listener.Bind(endpoint);
-        BoundEndPoint = (IPEndPoint)listener.LocalEndPoint;
-      }
-      catch
-      {
-        listener.Dispose();
-        throw;
-      }
-
-      Listener = listener;
+      listener.Bind(endpoint);
+      BoundEndPoint = listener.LocalEndPoint;
+      return listener;
+    }
+    catch
+    {
+      listener.Dispose();
+      throw;
     }
   }
 
@@ -71,8 +92,7 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
         throw new InvalidOperationException("Socket listener is already started.");
 
       Listener.Listen((int)SocketOptionName.MaxConnections); // the system's largest backlog, as TcpListener uses
-      Lifetime = new CancellationTokenSource();
-      AcceptTask = Task.Run(() => AcceptLoopAsync(handler ?? EmptySocketPeerHandler.Shared));
+      BeginAccepting(handler);
     }
 
     return ValueTask.CompletedTask;
@@ -82,26 +102,117 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
   public ValueTask StartAsync(
       IPEndPoint endpoint,
       ISocketPeerHandler handler,
+      CancellationToken cancellationToken = default) =>
+      StartAsync((EndPoint)endpoint, handler, cancellationToken);
+
+  /// <summary>Binds and starts accepting on an IP or Unix domain endpoint.</summary>
+  public ValueTask StartAsync(
+      EndPoint endpoint,
+      ISocketPeerHandler handler,
       CancellationToken cancellationToken = default)
   {
     ArgumentNullException.ThrowIfNull(endpoint);
     cancellationToken.ThrowIfCancellationRequested();
-    Bind(endpoint);
-    return StartAsync(handler, cancellationToken);
+    lock (Sync)
+    {
+      EnsureUnbound();
+      var listener = BindSocket(endpoint);
+      try
+      {
+        cancellationToken.ThrowIfCancellationRequested();
+        listener.Listen((int)SocketOptionName.MaxConnections);
+        Listener = listener;
+        BeginAccepting(handler);
+      }
+      catch
+      {
+        Listener = null;
+        BoundEndPoint = null;
+        listener.Dispose();
+        throw;
+      }
+    }
+    return ValueTask.CompletedTask;
   }
 
-  // Started by StartAsync once Listener and Lifetime are set.
+  /// <summary>
+  /// Starts accepting from an already-listening TCP or Unix domain stream socket.
+  /// Ownership transfers on success. The caller retains ownership on failure.
+  /// </summary>
+  public ValueTask StartFromListenerAsync(
+      System.Net.Sockets.Socket listener,
+      ISocketPeerHandler handler,
+      CancellationToken cancellationToken = default)
+  {
+    ArgumentNullException.ThrowIfNull(listener);
+    cancellationToken.ThrowIfCancellationRequested();
+    lock (Sync)
+    {
+      EnsureUnbound();
+      var endpoint = listener.LocalEndPoint;
+      if (listener.SocketType != SocketType.Stream
+          || endpoint is not (IPEndPoint or UnixDomainSocketEndPoint)
+          || (int)listener.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.AcceptConnection) != 1)
+      {
+        throw new ArgumentException("An already-listening TCP or Unix domain stream socket is required.", nameof(listener));
+      }
+      if (unixPeerAuthentication is not null)
+        UnixPeerAuthentication.Validate(listener.AddressFamily);
+      cancellationToken.ThrowIfCancellationRequested();
+
+      Listener = listener;
+      BoundEndPoint = endpoint;
+      try
+      {
+        BeginAccepting(handler);
+      }
+      catch
+      {
+        Listener = null;
+        BoundEndPoint = null;
+        throw;
+      }
+    }
+    return ValueTask.CompletedTask;
+  }
+
+  void EnsureUnbound()
+  {
+    if (Disposed)
+      throw new ObjectDisposedException(nameof(SocketListener));
+    if (Listener is not null)
+      throw new InvalidOperationException("Socket listener is already bound.");
+  }
+
+  // Called under Sync once Listener is installed.
+  void BeginAccepting(ISocketPeerHandler handler)
+  {
+    Lifetime = new CancellationTokenSource();
+    try
+    {
+      AcceptTask = Task.Run(() => AcceptLoopAsync(handler ?? EmptySocketPeerHandler.Shared));
+    }
+    catch
+    {
+      Lifetime.Dispose();
+      Lifetime = null;
+      throw;
+    }
+  }
+
   async Task AcceptLoopAsync(ISocketPeerHandler handler)
   {
     var listener = Listener;
     var lifetime = Lifetime;
+    var tcp = listener.AddressFamily != AddressFamily.Unix;
     while (!lifetime.IsCancellationRequested)
     {
       System.Net.Sockets.Socket client = null;
       try
       {
         client = await listener.AcceptAsync(lifetime.Token);
-        client.NoDelay = true;
+        if (tcp)
+          client.NoDelay = true;
         if (!TryAdmit(client))
         {
           client = null;
@@ -167,13 +278,16 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
     {
       using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token);
       timeout.CancelAfter(Options.HandshakeTimeout);
-      stream = await Options.StreamFilter.WrapServerAsync(
-          new NetworkStream(client, ownsSocket: true),
-          Options.NodeId,
-          timeout.Token);
+      var authentication = unixPeerAuthentication;
+      var credentials = authentication is null
+          ? null
+          : LinuxUnixSocket.GetPeerCredentials(client, authentication.IncludeSupplementaryGroups);
+      stream = new NetworkStream(client, ownsSocket: true);
+      stream = await Options.StreamFilter.WrapServerAsync(stream, Options.NodeId, timeout.Token);
       var reader = SocketPeer.CreateReader(stream, Options);
-      var (remoteNodeId, remoteWindow) = await RunServerHandshakeAsync(stream, reader, timeout.Token);
-      var peer = new SocketPeer(client, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
+      var (remoteNodeId, remoteWindow) = await RunServerHandshakeAsync(stream, reader, credentials, timeout.Token);
+      IDisposable connection = credentials is null ? client : new AuthenticatedUnixConnection(client, credentials);
+      var peer = new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
       lock (Sync)
         Peers.Add(peer);
       Interlocked.Decrement(ref PendingHandshakes);
@@ -188,8 +302,14 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
     catch (Exception ex)
     {
       ObservePeerAcceptFailed(client, ex);
-      stream?.Dispose();
-      client.Dispose();
+      try
+      {
+        stream?.Dispose();
+      }
+      finally
+      {
+        client.Dispose();
+      }
     }
     finally
     {
@@ -202,7 +322,10 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
   {
     try
     {
-      Options.Observer.ListenerAcceptFailed(EndPoint, exception);
+      if (LocalEndPoint is IPEndPoint ipEndPoint)
+        Options.Observer.ListenerAcceptFailed(ipEndPoint, exception);
+      else
+        Options.Observer.ListenerAcceptFailed(LocalEndPoint, exception);
     }
     catch
     {
@@ -212,10 +335,10 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
   void ObservePeerAcceptFailed(System.Net.Sockets.Socket client, Exception exception)
   {
     SocketMetrics.HandshakeFailed("server", exception);
-    IPEndPoint remoteEndPoint = null;
+    EndPoint remoteEndPoint = null;
     try
     {
-      remoteEndPoint = client.RemoteEndPoint as IPEndPoint;
+      remoteEndPoint = client.RemoteEndPoint;
     }
     catch
     {
@@ -223,14 +346,18 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
 
     try
     {
-      Options.Observer.PeerAcceptFailed(remoteEndPoint, exception);
+      if (LocalEndPoint is IPEndPoint)
+        Options.Observer.PeerAcceptFailed(remoteEndPoint as IPEndPoint, exception);
+      else
+        Options.Observer.PeerAcceptFailed(remoteEndPoint, exception);
     }
     catch
     {
     }
   }
 
-  async ValueTask<(string NodeId, int MessageWindow)> RunServerHandshakeAsync(Stream stream, SocketFrameReader reader, CancellationToken cancellationToken)
+  async ValueTask<(string NodeId, int MessageWindow)> RunServerHandshakeAsync(
+      Stream stream, SocketFrameReader reader, UnixPeerCredentials credentials, CancellationToken cancellationToken)
   {
     var writer = new SocketFrameWriter(
         stream,
@@ -286,6 +413,8 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
       if (!auth.Succeeded)
         throw new SocketProtocolException(SocketProtocolError.Unauthorized, auth.Error);
       await Options.StreamFilter.VerifyRemoteNodeAsync(stream, auth.RemoteNodeId, cancellationToken);
+      if (credentials is not null)
+        await unixPeerAuthentication.VerifyAsync(credentials, auth.RemoteNodeId, cancellationToken);
 
       await writer.WriteAsync(new SocketFrame
       {
@@ -342,15 +471,12 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
       }
     }
 
-    SocketPeer[] peers;
     Task[] peerTasks;
     lock (Sync)
-    {
-      peers = [.. Peers];
       peerTasks = [.. PeerTasks];
-    }
-    foreach (var peer in peers)
-      await peer.DisposeAsync();
+
+    // Established peers close while pending handshakes are still unwinding.
+    await CloseEstablishedPeersAsync();
 
     if (peerTasks.Length > 0)
     {
@@ -361,8 +487,23 @@ public sealed class SocketListener(SocketFabricOptions options = null) : IAsyncD
       catch
       {
       }
+
+      // A handshake that finished during shutdown may have added a peer after the first close.
+      await CloseEstablishedPeersAsync();
     }
 
     lifetime?.Dispose();
+  }
+
+  async ValueTask CloseEstablishedPeersAsync()
+  {
+    SocketPeer[] peers;
+    lock (Sync)
+    {
+      peers = [.. Peers];
+      Peers.Clear();
+    }
+    foreach (var peer in peers)
+      await peer.DisposeAsync();
   }
 }

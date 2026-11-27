@@ -98,6 +98,49 @@ public sealed partial class SocketFabricTests
   }
 
   [Test]
+  public async Task TcpAcceptFailure_UsesTheOriginalIpObserverCallback()
+  {
+    var observer = new TcpAcceptFailureObserver();
+    await using var listener = await StartListenerAsync(
+        new SocketFabricOptions { Observer = new CompositeSocketObserver(observer) },
+        new DelegateSocketPeerHandler());
+    using var client = new TcpClient(AddressFamily.InterNetwork);
+    await client.ConnectAsync(listener.EndPoint);
+    var localEndPoint = client.Client.LocalEndPoint;
+    client.Client.Shutdown(SocketShutdown.Send);
+
+    var failure = await observer.Failure.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert.That(failure.UsedIpOverload, Is.True);
+    Assert.That(failure.RemoteEndPoint, Is.EqualTo(localEndPoint));
+  }
+
+  [Test]
+  public async Task DisposeAsync_ClosesEstablishedTcpPeersWhileAHandshakeIsPending()
+  {
+    var filter = new BlockingSecondHandshakeFilter();
+    await using var listener = await StartListenerAsync(
+        new SocketFabricOptions { StreamFilter = filter },
+        new DelegateSocketPeerHandler());
+    var connector = new SocketConnector();
+    await using var peer = await connector.ConnectAsync(listener.EndPoint, null);
+    using var pending = new TcpClient();
+    await pending.ConnectAsync(listener.EndPoint);
+    await filter.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    var shutdown = listener.DisposeAsync().AsTask();
+    try
+    {
+      await peer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+      Assert.That(shutdown.IsCompleted, Is.False);
+    }
+    finally
+    {
+      filter.Release.TrySetResult();
+      await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+  }
+
+  [Test]
   public async Task RequestBatchAsync_AuthorizesEachItemWithoutClosingPeer()
   {
     var handlerCalls = 0;
@@ -1791,6 +1834,40 @@ public sealed partial class SocketFabricTests
     public void PeerAcceptFailed(IPEndPoint remoteEndPoint, Exception exception)
     {
       throw new InvalidOperationException("observer failed");
+    }
+  }
+
+  sealed class TcpAcceptFailureObserver : ISocketObserver
+  {
+    public TaskCompletionSource<(EndPoint RemoteEndPoint, bool UsedIpOverload)> Failure { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void PeerAcceptFailed(IPEndPoint remoteEndPoint, Exception exception) =>
+        Failure.TrySetResult((remoteEndPoint, true));
+
+    public void PeerAcceptFailed(EndPoint remoteEndPoint, Exception exception) =>
+        Failure.TrySetResult((remoteEndPoint, false));
+  }
+
+  sealed class BlockingSecondHandshakeFilter : ISocketStreamFilter
+  {
+    int Accepted;
+
+    public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public ValueTask<Stream> WrapClientAsync(Stream stream, string localNodeId, CancellationToken cancellationToken) =>
+        ValueTask.FromResult(stream);
+
+    public async ValueTask<Stream> WrapServerAsync(Stream stream, string localNodeId, CancellationToken cancellationToken)
+    {
+      if (Interlocked.Increment(ref Accepted) == 2)
+      {
+        Waiting.TrySetResult();
+        await Release.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        cancellationToken.ThrowIfCancellationRequested();
+      }
+      return stream;
     }
   }
 

@@ -55,7 +55,7 @@ public sealed class SocketFabricOptions
   public int MaxPendingHandshakes { get; init; } = 256;
   public int MaxConnections { get; init; } = int.MaxValue;
 
-  // Kernel send and receive buffer size per connection, in bytes; 0 keeps the operating system's default.
+  // Kernel send and receive buffer size for TCP sockets created here. Zero keeps the operating system's default.
   // Applied before the connection is established, so TCP can scale its window to it, and used by the
   // kernel only for data actually buffered. The default is 1 MB on Windows, whose default buffers make
   // each socket write wait for the remote to drain the previous one: measured on loopback, 1 MB messages

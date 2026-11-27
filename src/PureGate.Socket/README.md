@@ -1,6 +1,6 @@
 # PureGate.Socket
 
-PureGate.Socket is a raw TCP fabric for long-lived peer connections.
+PureGate.Socket is a messaging fabric for long-lived peer connections over TCP and Unix domain sockets.
 
 It is intentionally independent from PureGate application concepts. It does not know about ZoneTree, blobs, mail, auth users, deployments, or cluster membership. Those become services on top of the fabric.
 
@@ -8,7 +8,7 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 
 ## Shape
 
-- Length-prefixed binary TCP frames.
+- Length-prefixed binary frames over TCP or Unix domain stream sockets.
 - Raw payload bytes without JSON/base64 envelope overhead.
 - Pipe-backed frame reading and writing.
 - Bidirectional request/response.
@@ -38,7 +38,7 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 - Composite observer for combining registry, metrics, and logging.
 - Accept/handshake failure observer hook.
 - Graceful close frame on peer disposal.
-- Reconnecting single-peer client wrapper, by IP address or host name (resolved on every reconnect).
+- Reconnecting single-peer client wrapper, by IP address, host name (resolved on every reconnect), or Unix socket path.
 - Fast detection of half-open connections: a request timeout triggers a liveness ping (`LivenessProbeTimeout`).
 - Optional background keep-connected client loop with bounded jittered backoff.
 - Explicit idempotent request retry policy.
@@ -109,6 +109,8 @@ public sealed class MessagePackSocketMessageCodec : ISocketMessageCodec
 Its types are annotated with `[MessagePackObject]` and `[Key]`. Pass `MessagePackSerializerOptions` to both calls for contractless types, LZ4 compression or a source-generated resolver for AOT.
 
 ## Socket buffers
+
+Unix domain sockets and externally supplied listeners use their existing kernel buffer settings.
 
 `SocketBufferBytes` sets each connection's kernel send and receive buffers, before the connection is established so TCP can scale its window to them. The kernel uses that memory only for data actually buffered. The default is 1 MB on Windows. Its own defaults made each socket write wait for the remote to drain the previous one: measured on loopback, 1 MB messages from 16 callers ran 9× faster and 64 KB messages from 64 callers 3× faster with 1 MB buffers. Elsewhere the default is 0, which keeps the operating system's setting: Linux tunes its buffers automatically, and setting them explicitly turns that tuning off.
 

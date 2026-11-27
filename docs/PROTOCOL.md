@@ -1,6 +1,6 @@
 # PureGate.Socket wire protocol
 
-This describes the bytes PureGate.Socket peers exchange over one TCP connection (optionally inside TLS). The handshake carries the protocol version (currently 1), so peers built from mismatched sources fail at connect time instead of misreading frames.
+This describes the bytes PureGate.Socket peers exchange over one TCP or Unix domain stream connection (optionally inside TLS). The handshake carries the protocol version (currently 1), so peers built from mismatched sources fail at connect time instead of misreading frames.
 
 ## Encoding primitives
 

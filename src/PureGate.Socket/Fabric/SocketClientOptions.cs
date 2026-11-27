@@ -1,3 +1,5 @@
+using PureGate.Socket.Linux;
+
 namespace PureGate.Socket.Fabric;
 
 public sealed class SocketClientOptions
@@ -11,6 +13,9 @@ public sealed class SocketClientOptions
   public TimeSpan ReconnectInitialDelay { get; init; } = TimeSpan.FromMilliseconds(100);
   public TimeSpan ReconnectMaxDelay { get; init; } = TimeSpan.FromSeconds(10);
   public double ReconnectJitterRatio { get; init; } = 0.2;
+
+  /// <summary>Requires Linux Unix peer credentials when set.</summary>
+  public UnixPeerAuthentication UnixPeerAuthentication { get; init; }
 
   internal SocketClientOptions Normalize()
   {
@@ -35,6 +40,7 @@ public sealed class SocketClientOptions
       KeepConnected = KeepConnected,
       ReconnectInitialDelay = initialDelay,
       ReconnectMaxDelay = maxDelay,
+      UnixPeerAuthentication = UnixPeerAuthentication,
       ReconnectJitterRatio = double.IsFinite(ReconnectJitterRatio)
           ? Math.Clamp(ReconnectJitterRatio, 0, 1)
           : 0.2

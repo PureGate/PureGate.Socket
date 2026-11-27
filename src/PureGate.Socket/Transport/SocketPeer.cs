@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Threading.Channels;
 using PureGate.Socket.Framing;
 using PureGate.Socket.Handling;
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 using PureGate.Socket.Serialization;
 
@@ -16,7 +17,7 @@ public sealed partial class SocketPeer : IAsyncDisposable
   const string BatchEventOperation = "batch.event";
   const string BatchEventRequestOperation = "batch.event.request";
 
-  // The TcpClient of a connector or the accepted socket of a listener; disposed when the peer closes.
+  // Owns the connected socket and is disposed when the peer closes.
   readonly IDisposable Connection;
   readonly Stream Stream;
   readonly SocketFabricOptions Options;
@@ -108,6 +109,9 @@ public sealed partial class SocketPeer : IAsyncDisposable
 
   public string LocalNodeId { get; }
   public string RemoteNodeId { get; }
+
+  /// <summary>The opt-in kernel identity snapshot of the remote Linux Unix socket peer.</summary>
+  public UnixPeerCredentials UnixPeerCredentials => (Connection as AuthenticatedUnixConnection)?.Credentials;
   public string ConnectionId { get; } = Guid.NewGuid().ToString("N");
   public SocketPeerState State { get; private set; } = SocketPeerState.Connecting;
   public Task Completion => Closed.Task;

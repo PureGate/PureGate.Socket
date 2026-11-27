@@ -33,7 +33,7 @@ public sealed class SocketClient : IAsyncDisposable
   {
   }
 
-  // endPoint is an IPEndPoint or a DnsEndPoint.
+  // endPoint is an IPEndPoint, DnsEndPoint or UnixDomainSocketEndPoint.
   public SocketClient(
       EndPoint endPoint,
       ISocketPeerHandler handler,
@@ -44,7 +44,7 @@ public sealed class SocketClient : IAsyncDisposable
     Handler = handler ?? EmptySocketPeerHandler.Shared;
     Options = (options ?? new SocketFabricOptions()).Normalize();
     ClientOptions = (clientOptions ?? SocketClientOptions.Default).Normalize();
-    Connector = new SocketConnector(Options);
+    Connector = new SocketConnector(Options, ClientOptions.UnixPeerAuthentication);
     if (ClientOptions.KeepConnected)
       KeepConnectedTask = Task.Run(KeepConnectedLoopAsync);
   }
