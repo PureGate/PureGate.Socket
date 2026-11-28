@@ -247,39 +247,33 @@ public sealed partial class SocketPeer
         return;
       }
 
-      var write = FlushBatch.WriteToAsync(Stream, WriteStall, Lifetime.Token);
-      if (!write.IsCompletedSuccessfully)
+      Task pending = null;
+      try
       {
-        if (inline && cancellationToken.CanBeCanceled)
+        // A disposed stream can throw before WriteToAsync returns a ValueTask.
+        var write = FlushBatch.WriteToAsync(Stream, WriteStall, Lifetime.Token);
+        if (!write.IsCompletedSuccessfully)
         {
-          var pending = write.AsTask();
-          try
+          if (inline && cancellationToken.CanBeCanceled)
           {
+            pending = write.AsTask();
             await pending.WaitAsync(cancellationToken);
           }
-          catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-          {
-            _ = FinishFlushInBackgroundAsync(pending);
-            throw;
-          }
-          catch (Exception ex)
-          {
-            WriteFailed(ex, inline);
-            return;
-          }
-        }
-        else
-        {
-          try
+          else
           {
             await write;
           }
-          catch (Exception ex)
-          {
-            WriteFailed(ex, inline);
-            return;
-          }
         }
+      }
+      catch (OperationCanceledException) when (pending is not null && cancellationToken.IsCancellationRequested)
+      {
+        _ = FinishFlushInBackgroundAsync(pending);
+        throw;
+      }
+      catch (Exception ex)
+      {
+        WriteFailed(ex, inline);
+        return;
       }
 
       written++;
@@ -394,9 +388,8 @@ public sealed partial class SocketPeer
       idle = IdleSignal;
       RoomSignal = null;
       IdleSignal = null;
-      // A flush in progress still owns its batch and releases the rest when it stops.
-      if (!Flushing)
-        Pending.Release();
+      // A flush in progress owns only FlushBatch. The pending segments can be returned now.
+      Pending.Release();
       UnflushedBytes = 0;
     }
 

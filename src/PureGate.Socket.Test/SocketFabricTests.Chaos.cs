@@ -103,6 +103,29 @@ public sealed partial class SocketFabricTests
 
   [Test]
   [Category("Chaos")]
+  public async Task Chaos_StreamDisposedBeforeSingleSegmentWriteFailsCleanly()
+  {
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var remote = new TcpClient(AddressFamily.InterNetwork);
+    await remote.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+    using var socket = await listener.AcceptSocketAsync();
+    using var incoming = new NetworkStream(socket, ownsSocket: false);
+    using var outgoing = new NetworkStream(socket, ownsSocket: false);
+    // Keep the read loop alive while the write starts on an already-disposed stream.
+    outgoing.Dispose();
+
+    var options = new SocketFabricOptions();
+    await using var peer = new SocketPeer(
+        socket, outgoing, SocketPeer.CreateReader(incoming, options), "local", "remote", 1, options, null);
+
+    var result = await peer.RequestAsync("test", "echo", [42], TimeSpan.FromSeconds(5));
+    Assert.That(result.ErrorCode, Is.EqualTo(SocketProtocolError.ConnectionClosed));
+    await peer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+  }
+
+  [Test]
+  [Category("Chaos")]
   public async Task Chaos_ReconnectStormLeavesNoConnectionsBehind()
   {
     var connected = 0;
