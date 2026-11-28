@@ -63,36 +63,47 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task ConnectedSocket_TcpPairServes()
   {
-    var upstream = new TcpListener(IPAddress.Loopback, 0);
-    upstream.Start();
-    try
+    var (serverEnd, clientEnd) = await NewTcpPairAsync();
+    using var acceptedSocket = serverEnd;
+    using var connectedSocket = clientEnd;
+    await using var listener = new SocketListener();
+    var serving = listener.AcceptAsync(serverEnd, new DelegateSocketPeerHandler
     {
-      using var clientEnd = new NetSocket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-      await clientEnd.ConnectAsync((IPEndPoint)upstream.LocalEndpoint);
-      var serverEnd = await upstream.AcceptSocketAsync();
-      await using var listener = new SocketListener();
-      var serving = listener.AcceptAsync(serverEnd, new DelegateSocketPeerHandler
-      {
-        OnRequest = (peer, request, _) => ValueTask.FromResult(SocketResponse.Success(peer.Codec, request.ReadPayload<int>(peer.Codec) + 1))
-      }).AsTask();
-      var connecting = new SocketConnector().ConnectAsync(clientEnd, null).AsTask();
-      await Task.WhenAll(serving, connecting).WaitAsync(TimeSpan.FromSeconds(10));
-      await using var client = await connecting;
-      Assert.That(await client.RequestAsync<int, int>("test", "next", 41), Is.EqualTo(42));
-      Assert.That(serverEnd.NoDelay, Is.True);
-    }
-    finally
-    {
-      upstream.Stop();
-    }
+      OnRequest = (peer, request, _) => ValueTask.FromResult(SocketResponse.Success(peer.Codec, request.ReadPayload<int>(peer.Codec) + 1))
+    }).AsTask();
+    var connecting = new SocketConnector().ConnectAsync(clientEnd, null).AsTask();
+    await Task.WhenAll(serving, connecting).WaitAsync(TimeSpan.FromSeconds(10));
+    await using var client = await connecting;
+    Assert.That(await client.RequestAsync<int, int>("test", "next", 41), Is.EqualTo(42));
+    Assert.That(serverEnd.NoDelay, Is.True);
+  }
+
+  [Test]
+  public async Task AdoptedTcpListener_TransfersOwnershipAfterListening()
+  {
+    using var original = new NetSocket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+    original.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+    var handle = original.SafeHandle;
+    await using var listener = new SocketListener();
+
+    await Assert.ThrowsAsync<ArgumentException>(async () => await listener.StartFromListenerAsync(original, null));
+    Assert.That(handle.IsClosed, Is.False);
+    original.Listen(1);
+
+    await listener.StartFromListenerAsync(original, null);
+    await using var peer = await new SocketConnector().ConnectAsync(listener.LocalEndPoint, null);
+    Assert.That(peer.State, Is.EqualTo(SocketPeerState.Connected));
+
+    await listener.DisposeAsync();
+    await peer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert.That(handle.IsClosed, Is.True);
   }
 
   [TestCase(true)]
   [TestCase(false)]
   public async Task ConnectedSocket_SilentRemoteTimesOutAndClosesTheSocket(bool serverSide)
   {
-    RequireLinux();
-    var (mine, silent) = NewSocketPair();
+    var (mine, silent) = await NewTcpPairAsync();
     using (silent)
     {
       var options = new SocketFabricOptions { HandshakeTimeout = TimeSpan.FromMilliseconds(300) };
@@ -114,14 +125,13 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task ConnectedSocket_AcceptRespectsMaxConnectionsAndChecksArguments()
   {
-    RequireLinux();
     await using var listener = new SocketListener(new SocketFabricOptions { MaxConnections = 1 });
-    var (serverEnd, clientEnd) = NewSocketPair();
+    var (serverEnd, clientEnd) = await NewTcpPairAsync();
     var serving = listener.AcceptAsync(serverEnd, null).AsTask();
     await using var client = await new SocketConnector().ConnectAsync(clientEnd, null);
     await serving.WaitAsync(TimeSpan.FromSeconds(10));
 
-    var (refused, other) = NewSocketPair();
+    var (refused, other) = await NewTcpPairAsync();
     using (other)
     {
       var error = await Assert.ThrowsAsync<SocketProtocolException>(async () => await listener.AcceptAsync(refused, null));
@@ -130,7 +140,7 @@ public sealed partial class SocketFabricTests
     }
 
     // Argument errors come first and leave the socket to the caller: a datagram socket, or one not connected.
-    using var datagram = new NetSocket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
+    using var datagram = new NetSocket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
     using var unconnected = new NetSocket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
     foreach (var socket in new[] { datagram, unconnected })
     {
@@ -145,13 +155,11 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task TrySendEvent_SendsAtOnceRefusesWithoutRoomAndResumesAfterWaiting()
   {
-    RequireLinux();
-    using var path = new UnixSocketPath();
     var received = new List<int>();
     var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     // A remote that queues one message and handles one at a time, stuck on the gate.
     await using var listener = new SocketListener(new SocketFabricOptions { MaxQueuedHandlers = 1 });
-    await listener.StartAsync(path.EndPoint, new DelegateSocketPeerHandler
+    await listener.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler
     {
       OnEvent = async (peer, socketEvent, _) =>
       {
@@ -160,7 +168,7 @@ public sealed partial class SocketFabricTests
         await gate.Task;
       }
     });
-    await using var peer = await new SocketConnector().ConnectAsync(path.EndPoint, null);
+    await using var peer = await new SocketConnector().ConnectAsync(listener.EndPoint, null);
 
     var accepted = 0;
     Task room = null;
@@ -193,12 +201,10 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task TrySendEvent_TooLargeThrowsWithoutLosingRoomAndClosedReturnsFalse()
   {
-    RequireLinux();
-    using var path = new UnixSocketPath();
     var events = 0;
     var options = new SocketFabricOptions { MaxQueuedHandlers = 1, MaxFrameSizeBytes = 1024 };
     var listener = new SocketListener(options);
-    await listener.StartAsync(path.EndPoint, new DelegateSocketPeerHandler
+    await listener.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler
     {
       OnEvent = (_, _, _) =>
       {
@@ -206,7 +212,7 @@ public sealed partial class SocketFabricTests
         return ValueTask.CompletedTask;
       }
     });
-    await using var peer = await new SocketConnector(options).ConnectAsync(path.EndPoint, null);
+    await using var peer = await new SocketConnector(options).ConnectAsync(listener.EndPoint, null);
 
     var error = Assert.Throws<SocketProtocolException>(() => peer.TrySendEvent("test", "large", new byte[4096]));
     Assert.That(error.ErrorCode, Is.EqualTo(SocketProtocolError.PayloadTooLarge));
@@ -225,14 +231,14 @@ public sealed partial class SocketFabricTests
   [TestCase(false)]
   public async Task WriteStall_ClosesAConnectionWhoseRemoteStopsReading(bool stallTimeout)
   {
-    RequireLinux();
-    using var path = new UnixSocketPath();
+    const int socketBufferBytes = 64 * 1024;
     var connected = new TaskCompletionSource<SocketPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
     await using var listener = new SocketListener(new SocketFabricOptions
     {
+      SocketBufferBytes = socketBufferBytes,
       WriteStallTimeout = stallTimeout ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero
     });
-    await listener.StartAsync(path.EndPoint, new DelegateSocketPeerHandler
+    await listener.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler
     {
       OnConnect = (peer, _) =>
       {
@@ -242,8 +248,12 @@ public sealed partial class SocketFabricTests
       OnRequest = (_, _, _) => ValueTask.FromResult(new SocketResponse { Succeeded = true, Payload = new byte[8 * 1024 * 1024] })
     });
     var filter = new StopReadingStreamFilter();
-    await using var client = await new SocketConnector(new SocketFabricOptions { StreamFilter = filter })
-        .ConnectAsync(path.EndPoint, null);
+    await using var client = await new SocketConnector(new SocketFabricOptions
+    {
+      SocketBufferBytes = socketBufferBytes,
+      StreamFilter = filter
+    })
+        .ConnectAsync(listener.EndPoint, null);
     var server = await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
     // The client keeps its connection, and its heartbeats, but reads nothing more.
@@ -310,8 +320,7 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task ConnectedSocket_DisposeWaitsForAcceptsInProgress()
   {
-    RequireLinux();
-    var (mine, silent) = NewSocketPair();
+    var (mine, silent) = await NewTcpPairAsync();
     using (silent)
     {
       var listener = new SocketListener(new SocketFabricOptions { HandshakeTimeout = TimeSpan.FromSeconds(30) });
@@ -329,14 +338,12 @@ public sealed partial class SocketFabricTests
   [Test]
   public async Task TrySendEvent_RefusesWhenTheWriteBufferFilledWhileItSerialized()
   {
-    RequireLinux();
-    using var path = new UnixSocketPath();
     await using var listener = new SocketListener();
-    await listener.StartAsync(path.EndPoint, new DelegateSocketPeerHandler());
+    await listener.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler());
     var codec = new PausingCodec();
     var filter = new StopWritingStreamFilter();
     await using var peer = await new SocketConnector(new SocketFabricOptions { Codec = codec, StreamFilter = filter })
-        .ConnectAsync(path.EndPoint, null);
+        .ConnectAsync(listener.EndPoint, null);
 
     // Nothing reaches the socket from now on, so what is encoded stays in the write buffer.
     filter.StopWriting();
@@ -354,6 +361,26 @@ public sealed partial class SocketFabricTests
     // The paused send looked before the buffer filled; it must look again before it queues.
     codec.Resume();
     Assert.That(await paused.WaitAsync(TimeSpan.FromSeconds(5)), Is.False);
+  }
+
+  static async Task<(NetSocket Server, NetSocket Client)> NewTcpPairAsync()
+  {
+    using var listener = new NetSocket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+    listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+    listener.Listen(1);
+
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var client = new NetSocket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+    try
+    {
+      await client.ConnectAsync(listener.LocalEndPoint, timeout.Token);
+      return (await listener.AcceptAsync(timeout.Token), client);
+    }
+    catch
+    {
+      client.Dispose();
+      throw;
+    }
   }
 
   // A socket pair (socketpair(2)): connected Unix stream sockets, with nothing listening anywhere.

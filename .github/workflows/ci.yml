@@ -31,7 +31,14 @@ jobs:
         run: dotnet build PureGate.Socket.slnx -c Release
 
       - name: Test
-        run: dotnet test src/PureGate.Socket.Test -c Release --no-build --blame-hang-timeout 2m --collect:"XPlat Code Coverage" --results-directory artifacts/coverage
+        shell: bash
+        run: |
+          coverage=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Linux descriptor and kernel interop code is exercised by the Linux job.
+            coverage+=(-- 'DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.ExcludeByFile=**/Linux/*.cs,**/Transport/SocketPeer.FileDescriptors.cs,**/LibraryImports.g.cs')
+          fi
+          dotnet test src/PureGate.Socket.Test -c Release --no-build --blame-hang-timeout 2m --collect:"XPlat Code Coverage" --results-directory artifacts/coverage "${coverage[@]}"
 
       # Fails the build when line coverage of the library drops below 85% on any framework.
       - name: Coverage gate

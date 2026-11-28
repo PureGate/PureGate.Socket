@@ -403,15 +403,19 @@ public sealed partial class SocketFabricTests
   }
 
   [Test]
-  public async Task DescriptorOptions_RequireAPlainLinuxUnixConnection()
+  public async Task DescriptorOptions_RejectTcp()
   {
-    RequireLinux();
-    await using (var tcp = new SocketListener(DescriptorOptions))
-      await Assert.ThrowsAsync<PlatformNotSupportedException>(async () =>
-          await tcp.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler()));
+    await using var listener = new SocketListener(DescriptorOptions);
+    await Assert.ThrowsAsync<PlatformNotSupportedException>(async () =>
+        await listener.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), new DelegateSocketPeerHandler()));
     await Assert.ThrowsAsync<PlatformNotSupportedException>(async () =>
         await new SocketConnector(DescriptorOptions).ConnectAsync(new IPEndPoint(IPAddress.Loopback, 1), null));
+  }
 
+  [Test]
+  public async Task DescriptorOptions_RequireAPlainUnixSocket()
+  {
+    RequireLinux();
     using var path = new UnixSocketPath();
     var filtered = new SocketFabricOptions
     {
