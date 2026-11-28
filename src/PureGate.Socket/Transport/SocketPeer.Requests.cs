@@ -29,12 +29,19 @@ public sealed partial class SocketPeer
       try
       {
         ObserveRequestStarted(frame);
-        var request = new SocketRequest(
-            frame.MessageId,
-            frame.Service,
-            frame.Operation,
-            frame.PayloadMemory,
-            frame.IdempotencyKey);
+        var request = AcceptsDescriptorReply(frame)
+            ? SocketRequest.WithFileDescriptors(
+                frame.MessageId,
+                frame.Service,
+                frame.Operation,
+                frame.PayloadMemory,
+                (frame as DescriptorFrame)?.ReceivedDescriptors)
+            : new SocketRequest(
+                frame.MessageId,
+                frame.Service,
+                frame.Operation,
+                frame.PayloadMemory,
+                frame.IdempotencyKey);
         response = string.IsNullOrEmpty(request.IdempotencyKey)
             ? await HandleRequestAsync(request, requestTimeout.Token)
             : await HandleIdempotentRequestAsync(request, requestTimeout.Token);
@@ -53,6 +60,12 @@ public sealed partial class SocketPeer
       }
 
       response ??= SocketResponse.Failed(SocketProtocolError.UnsupportedOperation, "Request was not handled.");
+      if (response.CarriesFileDescriptors)
+      {
+        response = await TryWriteDescriptorReplyAsync(frame, response, metricsStarted);
+        if (response is null)
+          return;
+      }
 
       // A typed response is serialized here, straight into a pooled buffer. A value the codec cannot
       // serialize fails the request like a handler exception would.
@@ -158,6 +171,20 @@ public sealed partial class SocketPeer
     if (pending is null && !PendingRequests.TryGetValue(frame.MessageId, out pending))
       return;
 
+    if (frame is DescriptorFrame { ReceivedDescriptors: { } descriptors } descriptorFrame)
+    {
+      if (!pending.AcceptsFileDescriptors)
+        throw new SocketProtocolException(SocketProtocolError.ProtocolError, "A reply carried file descriptors its request did not accept.");
+
+      // The descriptors move to the result, and SocketDescriptorReply owns them. A descriptor request's
+      // payload is never pooled.
+      descriptorFrame.TakeReceivedDescriptors();
+      var result = SocketRequestResult.WithFileDescriptors(frame.PayloadMemory, frame.IsCompressed, descriptors);
+      if (!pending.TrySetResult(frame.MessageId, result))
+        descriptors.Dispose();
+      return;
+    }
+
     // A pooled payload (typed requests only) moves to the result; the requester releases it.
     var payload = frame.PayloadMemory;
     var owned = frame.PayloadIsPooled ? frame.TakePayload() : SocketPayload.Empty;
@@ -259,6 +286,7 @@ public sealed partial class SocketPeer
       {
         var response = await HandleRequestAsync(request, cancellationToken)
             ?? SocketResponse.Failed(SocketProtocolError.UnsupportedOperation, "Request was not handled.");
+        response = RefuseDescriptorReply(response);
         // Cached and possibly sent more than once, so its bytes are fixed now.
         _ = response.Payload;
         candidate.TrySetResult(response);
@@ -295,6 +323,7 @@ public sealed partial class SocketPeer
 
       var response = await Handler.HandleRequestAsync(this, request, cancellationToken)
           ?? SocketResponse.Failed(SocketProtocolError.UnsupportedOperation, "Request was not handled.");
+      response = RefuseDescriptorReply(response);
       return new SocketBatchResult(
           item.Id,
           response.Succeeded,

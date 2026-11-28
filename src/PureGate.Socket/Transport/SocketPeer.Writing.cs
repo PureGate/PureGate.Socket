@@ -24,11 +24,14 @@ namespace PureGate.Socket.Transport;
 // - Cancellation: a caller's token cancels waiting for room only. A frame is encoded whole or not at all,
 //   so the stream never carries a partial frame. A chunked message whose caller gives up between chunks is
 //   left incomplete; the remote discards it when it expires.
-// - Failure: a socket write that fails closes the connection, which fails every outstanding request.
+// - Failure: a socket write that fails closes the connection, which fails every outstanding request. So
+//   does one that waits for the remote longer than WriteStallTimeout, when that is set.
 public sealed partial class SocketPeer
 {
   readonly Lock WriteSync = new();
   readonly SocketWriteBuffer Pending = new();
+  // Closes the connection when a socket write waits longer than WriteStallTimeout; null when that is off.
+  readonly SocketWriteStall WriteStall;
   // The batch the flusher is writing; only the flusher (one at a time) touches it.
   readonly SocketWriteBatch FlushBatch = new();
   bool Flushing;
@@ -63,9 +66,16 @@ public sealed partial class SocketPeer
     {
       ThrowIfWritesClosed();
       var before = Pending.Length;
+      var offset = Writer.BytesWritten;
       oversized = Writer.Encode(frame, payloadOverride);
       if (oversized is null)
+      {
         frame.WriteStarted = true;
+        // Queued before the flusher can take the frame's bytes (it takes them under this lock), so the
+        // descriptors go out with the frame's first byte. A frame with descriptors is never oversized.
+        if (frame is DescriptorFrame { SendDescriptors: not null } descriptorFrame)
+          DescriptorStream.QueueSend(offset, descriptorFrame.TakeSendDescriptors());
+      }
       flush = CommitLocked(before);
     }
 
@@ -237,7 +247,7 @@ public sealed partial class SocketPeer
         return;
       }
 
-      var write = FlushBatch.WriteToAsync(Stream, Lifetime.Token);
+      var write = FlushBatch.WriteToAsync(Stream, WriteStall, Lifetime.Token);
       if (!write.IsCompletedSuccessfully)
       {
         if (inline && cancellationToken.CanBeCanceled)

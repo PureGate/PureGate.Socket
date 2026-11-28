@@ -18,6 +18,9 @@ public sealed partial class SocketPeer
     // before the request is registered, so the read loop sees the value for this request.
     public bool PooledResponse { get; set; }
 
+    // A descriptor request: its reply may carry descriptors. Set like PooledResponse.
+    public bool AcceptsFileDescriptors { get; set; }
+
     public PendingRequest()
     {
       Source.RunContinuationsAsynchronously = true;
@@ -133,11 +136,12 @@ public sealed partial class SocketPeer
     }
   }
 
-  PendingRequest RentPendingRequest(long messageId, bool pooledResponse)
+  PendingRequest RentPendingRequest(long messageId, bool pooledResponse, bool acceptsFileDescriptors)
   {
     if (!PendingRequestPool.TryDequeue(out var pending))
       pending = new PendingRequest();
     pending.PooledResponse = pooledResponse;
+    pending.AcceptsFileDescriptors = acceptsFileDescriptors;
     pending.Arm(messageId);
     return pending;
   }

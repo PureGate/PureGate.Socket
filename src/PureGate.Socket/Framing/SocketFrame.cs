@@ -1,8 +1,10 @@
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 
 namespace PureGate.Socket.Framing;
 
-sealed class SocketFrame
+// Not sealed only for DescriptorFrame, so that frames that carry no descriptors pay nothing for them.
+class SocketFrame
 {
   SocketPayload PayloadValue;
 
@@ -66,5 +68,33 @@ sealed class SocketFrame
   {
     PayloadValue.Dispose();
     PayloadValue = SocketPayload.Empty;
+  }
+}
+
+// A frame of a descriptor request or of its reply, on a connection that passes Unix file descriptors (see
+// UnixDescriptorStream). Only those are made as DescriptorFrame, so every other frame stays as small as before.
+sealed class DescriptorFrame : SocketFrame
+{
+  // Received: the descriptors that came with the frame. The frame owns them until a request or a reply
+  // takes them over; SocketPeer.ReleaseFrame closes any left.
+  internal UnixFileDescriptorSet ReceivedDescriptors { get; set; }
+  // Received: the frame came with descriptors this side had no room for. They were closed, and the message
+  // is refused as overloaded.
+  internal bool DescriptorsRefused { get; set; }
+  // To send: descriptors borrowed from the application. Encoding the frame hands them to the stream.
+  internal UnixDescriptorAttachment SendDescriptors { get; set; }
+
+  internal UnixDescriptorAttachment TakeSendDescriptors()
+  {
+    var descriptors = SendDescriptors;
+    SendDescriptors = null;
+    return descriptors;
+  }
+
+  internal UnixFileDescriptorSet TakeReceivedDescriptors()
+  {
+    var descriptors = ReceivedDescriptors;
+    ReceivedDescriptors = null;
+    return descriptors;
   }
 }

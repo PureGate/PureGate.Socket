@@ -10,11 +10,18 @@ namespace PureGate.Socket.Transport;
 public sealed partial class SocketPeer
 {
   const string OverBudgetMessage = "Connection memory budget exceeded.";
+  const string DescriptorBudgetMessage = "Connection file descriptor budget exceeded.";
 
   readonly SocketMemoryBudget MemoryBudget;
 
-  // Frees a frame's payload and gives its reservation back.
+  // Frees a frame's payload and gives its reservation back, and closes descriptors nobody took.
   void ReleaseFrame(SocketFrame frame)
+  {
+    (frame as DescriptorFrame)?.TakeReceivedDescriptors()?.Dispose();
+    ReleaseFramePayload(frame);
+  }
+
+  void ReleaseFramePayload(SocketFrame frame)
   {
     frame.ReleasePayload();
     MemoryBudget.Release(frame.ReservedBytes);
@@ -36,7 +43,7 @@ public sealed partial class SocketPeer
 
   // Refuses a message that does not fit the budget, in the way its kind allows. creditTaken is true when
   // the message never reached the handler queue, so its sender's credit still has to come back.
-  void RejectOverBudget(SocketMessageKind kind, long messageId, bool creditTaken)
+  void RejectOverBudget(SocketMessageKind kind, long messageId, bool creditTaken, string message = OverBudgetMessage)
   {
     SocketMetrics.MemoryRejected(kind);
     switch (kind)
@@ -50,7 +57,7 @@ public sealed partial class SocketPeer
           Kind = SocketMessageKind.Response,
           Ok = false,
           ErrorCode = SocketProtocolError.Overloaded,
-          ErrorMessage = OverBudgetMessage
+          ErrorMessage = message
         });
         break;
       case SocketMessageKind.StreamRequest:
@@ -62,7 +69,7 @@ public sealed partial class SocketPeer
           Kind = SocketMessageKind.StreamStart,
           Ok = false,
           ErrorCode = SocketProtocolError.Overloaded,
-          ErrorMessage = OverBudgetMessage
+          ErrorMessage = message
         });
         break;
       case SocketMessageKind.Response:
@@ -73,15 +80,15 @@ public sealed partial class SocketPeer
           Kind = SocketMessageKind.Response,
           Ok = false,
           ErrorCode = SocketProtocolError.Overloaded,
-          ErrorMessage = OverBudgetMessage
+          ErrorMessage = message
         });
         break;
       case SocketMessageKind.StreamItem:
-        FailIncomingStream(messageId, new SocketProtocolException(SocketProtocolError.Overloaded, OverBudgetMessage));
+        FailIncomingStream(messageId, new SocketProtocolException(SocketProtocolError.Overloaded, message));
         break;
       default:
         // An event has no reply, so closing the connection is the only way to tell its sender.
-        throw new SocketProtocolException(SocketProtocolError.Overloaded, OverBudgetMessage);
+        throw new SocketProtocolException(SocketProtocolError.Overloaded, message);
     }
   }
 
@@ -101,7 +108,7 @@ public sealed partial class SocketPeer
       return false;
     }
 
-    ReleaseFrame(frame);
+    ReleaseFramePayload(frame);
     frame.SetPayload(payload);
     frame.ReservedBytes = reserved;
     frame.Flags &= ~SocketFrameFlags.PayloadCompressed;
@@ -121,17 +128,20 @@ public sealed partial class SocketPeer
           pooled: false,
           out var payload,
           out _);
-      return new SocketRequestResult
-      {
-        Succeeded = result.Succeeded,
-        Payload = payload.Memory,
-        ErrorCode = result.ErrorCode,
-        ErrorMessage = result.ErrorMessage
-      };
+      return result.Descriptors is { } descriptors
+          ? SocketRequestResult.WithFileDescriptors(payload.Memory, compressed: false, descriptors)
+          : new SocketRequestResult
+          {
+            Succeeded = result.Succeeded,
+            Payload = payload.Memory,
+            ErrorCode = result.ErrorCode,
+            ErrorMessage = result.ErrorMessage
+          };
     }
     catch (SocketProtocolException ex)
     {
       // A peer that sends undecodable data is broken; the connection cannot be trusted any further.
+      result.Descriptors?.Dispose();
       _ = CloseAsync(ex).AsTask();
       return new SocketRequestResult
       {

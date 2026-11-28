@@ -1,11 +1,22 @@
+using PureGate.Socket.Linux;
 using PureGate.Socket.Serialization;
 
 namespace PureGate.Socket.Protocol;
 
-public sealed class SocketRequestResult
+// Not sealed only for DescriptorResult, so that results that carry no descriptors pay nothing for them.
+public class SocketRequestResult
 {
   // The payload arrived compressed; the requester decompresses it on its own thread.
   internal bool PayloadCompressed { get; init; }
+
+  // The descriptors a descriptor reply brought, owned by the SocketDescriptorReply made of this result; null
+  // for any other result.
+  internal UnixFileDescriptorSet Descriptors => (this as DescriptorResult)?.Received;
+
+  // A descriptor reply's result: always a success, and its payload is never pooled.
+  internal static SocketRequestResult WithFileDescriptors(
+      ReadOnlyMemory<byte> payload, bool compressed, UnixFileDescriptorSet descriptors) =>
+      new DescriptorResult(descriptors) { Succeeded = true, Payload = payload, PayloadCompressed = compressed };
 
   // A pooled buffer holding Payload, for typed requests only: released by the library once the payload
   // has been deserialized, and never handed to application code.
@@ -29,5 +40,10 @@ public sealed class SocketRequestResult
   public T ReadPayload<T>(ISocketMessageCodec codec)
   {
     return codec.Deserialize<T>(Payload);
+  }
+
+  sealed class DescriptorResult(UnixFileDescriptorSet descriptors) : SocketRequestResult
+  {
+    public UnixFileDescriptorSet Received { get; } = descriptors;
   }
 }

@@ -30,10 +30,13 @@ sealed class MessageCredits(long initial, long reserve = 0)
 
   public ValueTask AcquireAsync(CancellationToken cancellationToken)
   {
-    return Volatile.Read(ref WaiterCount) == 0 && TryTake(Reserve)
+    return TryAcquire()
         ? ValueTask.CompletedTask
         : AcquireSlowAsync(reserved: false, cancellationToken);
   }
+
+  // AcquireAsync's credit, only when it can be had without waiting. Never overtakes a waiter either.
+  public bool TryAcquire() => Volatile.Read(ref WaiterCount) == 0 && TryTake(Reserve);
 
   // For a message that runs in a handler lane at the remote: may use the reserve, and does not wait behind
   // general waiters.

@@ -19,7 +19,7 @@ frame = length:uint32-be  body          length = number of bytes in body, 2 to M
 body  = kind:u8  flags:u8  id:zigzag  [fields...]  payload
 ```
 
-The **payload** is everything left in the body after the fields; it has no length of its own.
+The **payload** is everything left in the body after the fields; it has no length of its own. On a connection that passes Unix file descriptors, the top 4 bits of `length` count the descriptors sent with the frame (see [Unix file descriptors](#unix-file-descriptors)); `MaxFrameSizeBytes` is at most 128 MiB, so a body length never needs them.
 
 ### Flags
 
@@ -77,7 +77,7 @@ error = code-index:varint  [code:str]  message:str
 
 | Kind | Name | Id | Fields used | Payload |
 |---|---|---|---|---|
-| 1 | Request | sender's request id | method, deadline, idempotency key | request body |
+| 1 | Request | sender's request id | method, deadline, idempotency key, value = 1 for a descriptor request | request body |
 | 2 | Response | id of the request | Ok, error | response body |
 | 3 | Event | sender's message id | method | event body |
 | 4 | Ping | any; `-2` is a liveness probe | | |
@@ -97,14 +97,24 @@ Ids are chosen by the side that starts an exchange; responses, stream frames and
 
 All handshake frames are Events with service `socket`, sent with literal names. Payloads are JSON.
 
-1. Client → server: `hello`, payload `{ version, nodeId, nonce }`.
-2. Server → client: `challenge`, Ok set, payload `{ version, nodeId, nonce, signature }`.
+1. Client → server: `hello`, payload `{ version, nodeId, nonce }`; value = `0x50474431` to offer Unix file descriptors.
+2. Server → client: `challenge`, Ok set, payload `{ version, nodeId, nonce, signature }`; value = `0x50474431` to accept the offer.
 3. Client → server: `proof`, value = the client's message window, payload `{ version, nodeId, signature }`.
 4. Server → client: `ready`, Ok set, value = the server's message window.
 
 A failure at any step is answered with `ready` without Ok and with an error, then the connection closes. The version in `hello` and `challenge` must match the receiver's. Until `ready`, frames are limited to `MaxHandshakeFrameBytes` (16 KB by default) in both directions; after it, to `MaxFrameSizeBytes`.
 
 The signatures are produced by the configured authenticator. `HmacSocketAuthenticator` signs, with HMAC-SHA256 and the secret the two nodes share, the concatenation of these fields, each as a 4-byte big-endian length followed by its UTF-8 bytes: `PureGate.Socket.v1`, `challenge` or `proof`, the version in decimal, the signer's node id, the other node's node id, the client nonce, the server nonce. Signatures are base64.
+
+## Unix file descriptors
+
+On Linux Unix domain connections without a stream filter, peers can pass file descriptors (`SCM_RIGHTS`) with requests and replies. A connection passes them when the client's `hello` offers them and the server's `challenge` accepts: both carry value `0x50474431` (`PGD1`). A peer that does not know the extension ignores the offer, and the connection then carries none. From `ready` on, in both directions:
+
+- **Count.** The top 4 bits of each frame's length prefix hold the number of descriptors sent with the frame, 0 to 15; the low 28 bits hold the body length.
+- **Sending.** A frame with descriptors starts a `sendmsg` of its own: its data begins with the frame's first byte, and the descriptors are its ancillary data. Linux delivers them with the read that reaches that byte, and never two sets in one read.
+- **Receiving.** The receiver reads with room for descriptors on every read, and keeps each set with the stream range of the read that brought it. The set belongs to the frame whose prefix announces it, which must start inside that range with the same count. Descriptors that are announced but missing, that arrive with another frame, or that no frame announces are a protocol violation.
+- **Which frames.** Only a descriptor request (a Request with value 1 and no idempotency key, not a batch) and an Ok Response to one may carry descriptors. A descriptor request may carry none; either way its reply may carry some. A frame with descriptors is never chunked, so a message that carries them must fit in one frame.
+- **Budget.** A receiver may hold a bounded number of descriptors the application has not taken yet (`MaxHeldUnixFileDescriptors`). Descriptors past it are closed on arrival and the message is refused as for the memory budget: a request with an `overloaded` Response, a reply by failing the request with `overloaded`.
 
 ## Chunking
 

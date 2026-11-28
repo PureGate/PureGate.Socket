@@ -65,6 +65,18 @@ public sealed partial class SocketPeer
   // what keeps two peers that flood each other from deadlocking.
   bool Dispatch(SocketFrame frame)
   {
+    // The reader let only descriptor requests and their successful replies carry descriptors.
+    if (frame is DescriptorFrame descriptorFrame)
+    {
+      if (descriptorFrame.DescriptorsRefused)
+      {
+        RejectOverBudget(frame.Kind, frame.MessageId, creditTaken: true, DescriptorBudgetMessage);
+        return true;
+      }
+      if (IsInternalBatch(frame.Service, frame.Operation))
+        throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Batch messages cannot carry file descriptors.");
+    }
+
     switch (frame.Kind)
     {
       case SocketMessageKind.Request:

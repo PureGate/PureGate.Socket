@@ -17,11 +17,51 @@ public static partial class LinuxUnixSocket
   public const int MaxDescriptorsPerMessage = 253;
 
   /// <summary>
+  /// Turns a received socket descriptor (from <c>TakeFileDescriptors</c>, for example) into a
+  /// <see cref="System.Net.Sockets.Socket"/> that owns it, without duplicating it. The handle gives up the
+  /// descriptor: it ends up closed without closing the descriptor, and must not be in use elsewhere. Throws,
+  /// leaving the handle as it was, when the handle is closed or does not hold a socket.
+  /// </summary>
+  public static System.Net.Sockets.Socket AdoptSocket(SafeFileHandle descriptor)
+  {
+    ArgumentNullException.ThrowIfNull(descriptor);
+    if (!OperatingSystem.IsLinux())
+      throw new PlatformNotSupportedException("This operation requires Linux.");
+    if (descriptor.IsInvalid || descriptor.IsClosed)
+      throw new ArgumentException("An open file descriptor is required.", nameof(descriptor));
+
+    // For a moment both handles name the descriptor; exactly one of them is left owning it.
+    var owned = new SafeSocketHandle(descriptor.DangerousGetHandle(), ownsHandle: true);
+    try
+    {
+      if (!IsSocket(owned))
+        throw new ArgumentException("The handle does not hold a socket.", nameof(descriptor));
+      var socket = new System.Net.Sockets.Socket(owned);
+      descriptor.SetHandleAsInvalid();
+      return socket;
+    }
+    catch
+    {
+      owned.SetHandleAsInvalid();
+      owned.Dispose();
+      throw;
+    }
+  }
+
+  static unsafe bool IsSocket(SafeSocketHandle handle)
+  {
+    const int soType = 3;
+    int type;
+    uint size = sizeof(int);
+    return GetSocketOption(handle, SolSocket, soType, &type, &size) == 0;
+  }
+
+  /// <summary>
   /// Attempts a nonblocking send of bytes and optional borrowed file descriptors. False means the socket
   /// would block. After a successful partial send, send the remaining bytes with an empty descriptor span.
   /// The caller still owns every input handle.
   /// </summary>
-  public static unsafe bool TrySend(
+  public static bool TrySend(
       System.Net.Sockets.Socket socket,
       ReadOnlySpan<byte> payload,
       ReadOnlySpan<SafeHandle> descriptors,
@@ -31,7 +71,16 @@ public static partial class LinuxUnixSocket
     if (payload.IsEmpty)
       throw new ArgumentException("At least one payload byte is required.", nameof(payload));
     ValidateDescriptorCapacity(descriptors.Length);
+    return TrySendCore(socket.SafeHandle, payload, descriptors, out bytesSent);
+  }
 
+  // TrySend without the argument checks, for callers that made them once (UnixDescriptorStream).
+  internal static unsafe bool TrySendCore(
+      SafeSocketHandle socketHandle,
+      ReadOnlySpan<byte> payload,
+      ReadOnlySpan<SafeHandle> descriptors,
+      out int bytesSent)
+  {
     var controlSize = descriptors.IsEmpty ? 0 : ControlSpace(descriptors.Length);
     Span<byte> control = stackalloc byte[controlSize];
     control.Clear();
@@ -61,7 +110,6 @@ public static partial class LinuxUnixSocket
         }
       }
 
-      var socketHandle = socket.SafeHandle;
       fixed (byte* data = payload)
       fixed (byte* ancillary = control)
       {
@@ -104,7 +152,7 @@ public static partial class LinuxUnixSocket
   /// Truncated ancillary data consumes the bytes, releases any delivered descriptors and throws.
   /// Use this API as the socket's only reader so another read cannot consume ancillary data.
   /// </summary>
-  public static unsafe bool TryReceive(
+  public static bool TryReceive(
       System.Net.Sockets.Socket socket,
       Span<byte> payload,
       Span<SafeFileHandle> descriptors,
@@ -115,11 +163,20 @@ public static partial class LinuxUnixSocket
     if (payload.IsEmpty)
       throw new ArgumentException("Provide room for at least one payload byte.", nameof(payload));
     ValidateDescriptorCapacity(descriptors.Length);
+    return TryReceiveCore(socket.SafeHandle, payload, descriptors, out bytesReceived, out descriptorCount);
+  }
 
+  // TryReceive without the argument checks, for callers that made them once (UnixDescriptorStream).
+  internal static unsafe bool TryReceiveCore(
+      SafeSocketHandle socketHandle,
+      Span<byte> payload,
+      Span<SafeFileHandle> descriptors,
+      out int bytesReceived,
+      out int descriptorCount)
+  {
     var controlSize = descriptors.IsEmpty ? 0 : ControlSpace(descriptors.Length);
     Span<byte> control = stackalloc byte[controlSize];
     int flags;
-    var socketHandle = socket.SafeHandle;
     fixed (byte* data = payload)
     fixed (byte* ancillary = control)
     {

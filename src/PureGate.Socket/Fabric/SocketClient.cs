@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using PureGate.Socket.Handling;
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 using PureGate.Socket.Serialization;
 using PureGate.Socket.Transport;
@@ -147,6 +149,43 @@ public sealed class SocketClient : IAsyncDisposable
       CancellationToken cancellationToken = default)
   {
     return await RequestAsync(service, operation, payload, SocketClientRequestOptions.Default, cancellationToken);
+  }
+
+  /// <summary>
+  /// <see cref="SocketPeer.RequestWithFileDescriptorsAsync{TRequest}"/> on the current connection. Sent
+  /// once, never retried: a request that carries descriptors may have taken effect before a failure.
+  /// </summary>
+  public ValueTask<SocketDescriptorReply> RequestWithFileDescriptorsAsync<TRequest>(
+      string service,
+      string operation,
+      TRequest payload,
+      ReadOnlySpan<SafeHandle> descriptors,
+      CancellationToken cancellationToken = default)
+  {
+    // Borrowed before the first wait, so the caller may dispose its handles as soon as this returns.
+    var borrowed = UnixDescriptorAttachment.Borrow(descriptors, nameof(descriptors));
+    return SendDescriptorRequestAsync(service, operation, payload, borrowed, cancellationToken);
+  }
+
+  async ValueTask<SocketDescriptorReply> SendDescriptorRequestAsync<TRequest>(
+      string service,
+      string operation,
+      TRequest payload,
+      UnixDescriptorAttachment descriptors,
+      CancellationToken cancellationToken)
+  {
+    SocketPeer peer;
+    try
+    {
+      peer = await GetPeerAsync(cancellationToken);
+    }
+    catch
+    {
+      descriptors?.Release();
+      throw;
+    }
+
+    return await peer.SendTypedDescriptorRequestAsync(service, operation, payload, descriptors, cancellationToken);
   }
 
   public ValueTask<SocketRequestResult> RequestAsync<TRequest>(

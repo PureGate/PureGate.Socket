@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Text;
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 
 namespace PureGate.Socket.Framing;
@@ -17,6 +18,8 @@ sealed class SocketFrameReader(
   const int MinimumReadHint = 4096;
 
   readonly PipeReader Reader = PipeReader.Create(stream);
+  // Set on a connection that offers file descriptors; its frames claim them once both ends agreed.
+  readonly UnixDescriptorStream Descriptors = stream as UnixDescriptorStream;
   readonly List<(string Service, string Operation)> Methods = [];
 
   // Starts at the handshake limit; SocketPeer raises it to MaxFrameSizeBytes once the peer has
@@ -81,6 +84,15 @@ sealed class SocketFrameReader(
     if (!reader.TryReadBigEndian(out int length))
       return false;
 
+    // With descriptors negotiated, the prefix's top bits count the descriptors that came with the frame.
+    var descriptors = Descriptors is { Negotiated: true };
+    var descriptorCount = 0;
+    if (descriptors)
+    {
+      descriptorCount = (int)((uint)length >> SocketWire.DescriptorCountShift);
+      length &= SocketWire.FrameLengthMask;
+    }
+
     if (length < 2 || length > MaxFrameSizeBytes)
       throw new SocketProtocolException(SocketProtocolError.PayloadTooLarge, "Frame size is invalid.");
 
@@ -90,16 +102,45 @@ sealed class SocketFrameReader(
       return false;
     }
 
-    BytesRead += 4L + length;
     var body = buffer.Slice(reader.Position, length);
     consumed = buffer.GetPosition(length, reader.Position);
-    frame = DecodeBody(body, alias: null);
+    frame = descriptors
+        ? DecodeWithDescriptors(body, descriptorCount)
+        : DecodeBody(body, alias: null);
+    BytesRead += 4L + length;
     return true;
   }
 
+  // Decodes a frame of a connection that passes descriptors, with the descriptors that came with it. Only a
+  // descriptor request and a successful reply to one may carry them.
+  SocketFrame DecodeWithDescriptors(ReadOnlySequence<byte> body, int count)
+  {
+    var descriptors = Descriptors.TakeFrameDescriptors(BytesRead, count, out var refused);
+    if (descriptors is null && !refused)
+      return DecodeBody(body, alias: null);
+
+    DescriptorFrame frame = null;
+    try
+    {
+      frame = (DescriptorFrame)DecodeBody(body, alias: null, carriesDescriptors: true);
+      if (!SocketWire.MayCarryDescriptors(frame))
+        throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Only descriptor requests and their successful replies carry file descriptors.");
+      frame.ReceivedDescriptors = descriptors;
+      frame.DescriptorsRefused = refused;
+      return frame;
+    }
+    catch
+    {
+      frame?.ReleasePayload();
+      descriptors?.Dispose();
+      throw;
+    }
+  }
+
   // Decodes one frame body. When alias is the array the body lives in (a reassembled chunked frame, which
-  // nobody else uses), the payload is exposed in place instead of being copied.
-  internal SocketFrame DecodeBody(ReadOnlySequence<byte> body, byte[] alias)
+  // nobody else uses), the payload is exposed in place instead of being copied. A frame that came with
+  // descriptors is made as a DescriptorFrame, to hold them.
+  internal SocketFrame DecodeBody(ReadOnlySequence<byte> body, byte[] alias, bool carriesDescriptors = false)
   {
     var reader = new SequenceReader<byte>(body);
     var kind = (SocketMessageKind)ReadByte(ref reader);
@@ -107,16 +148,11 @@ sealed class SocketFrameReader(
       throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Unknown frame kind.");
 
     int flags = ReadByte(ref reader);
-    var frame = new SocketFrame
-    {
-      Kind = kind,
-      MessageId = SocketWire.UnZigZag(ReadVarint(ref reader)),
-      Ok = (flags & SocketWire.Ok) != 0,
-      Flags = flags & SocketFrameFlags.Known,
-      Service = string.Empty,
-      Operation = string.Empty,
-      IdempotencyKey = string.Empty
-    };
+    var frame = carriesDescriptors ? new DescriptorFrame() : new SocketFrame();
+    frame.Kind = kind;
+    frame.MessageId = SocketWire.UnZigZag(ReadVarint(ref reader));
+    frame.Ok = (flags & SocketWire.Ok) != 0;
+    frame.Flags = flags & SocketFrameFlags.Known;
 
     if ((flags & SocketWire.HasMethod) != 0)
       ReadMethod(ref reader, frame);

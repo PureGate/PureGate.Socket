@@ -39,8 +39,7 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
 
     try
     {
-      if (unixPeerAuthentication is not null)
-        UnixPeerAuthentication.Validate(endpoint.AddressFamily);
+      ValidateFamily(endpoint.AddressFamily);
       using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
       timeout.CancelAfter(Options.HandshakeTimeout);
       try
@@ -72,31 +71,30 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
     }
   }
 
-  async ValueTask<SocketPeer> ConnectUnixPeerAsync(
-      UnixDomainSocketEndPoint endpoint, ISocketPeerHandler handler, CancellationToken cancellationToken)
+  /// <summary>
+  /// Runs the client side of the handshake on a stream socket that is already connected: one end of a
+  /// socket pair, a descriptor inherited from a parent process, or one received over another connection
+  /// (<see cref="LinuxUnixSocket.AdoptSocket"/>). The other end runs the server side
+  /// (<see cref="SocketListener.AcceptAsync(System.Net.Sockets.Socket, ISocketPeerHandler, CancellationToken)"/>).
+  /// The socket is the peer's from the call on, and is closed when the handshake fails; only argument errors,
+  /// thrown first, leave it to the caller. HandshakeTimeout applies as it does to connecting to an endpoint.
+  /// </summary>
+  public async ValueTask<SocketPeer> ConnectAsync(
+      System.Net.Sockets.Socket connected,
+      ISocketPeerHandler handler,
+      CancellationToken cancellationToken = default)
   {
-    System.Net.Sockets.Socket socket = null;
-    Stream stream = null;
+    SocketPeer.ValidateConnectedSocket(connected, nameof(connected));
+    ValidateFamily(connected.AddressFamily);
     try
     {
-      var authentication = unixPeerAuthentication;
-      if (authentication is not null)
-        UnixPeerAuthentication.Validate(AddressFamily.Unix);
       using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
       timeout.CancelAfter(Options.HandshakeTimeout);
       try
       {
-        socket = new System.Net.Sockets.Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        await socket.ConnectAsync(endpoint, timeout.Token);
-        var credentials = authentication is null
-            ? null
-            : LinuxUnixSocket.GetPeerCredentials(socket, authentication.IncludeSupplementaryGroups);
-        stream = new NetworkStream(socket, ownsSocket: true);
-        stream = await Options.StreamFilter.WrapClientAsync(stream, Options.NodeId, timeout.Token);
-        var reader = SocketPeer.CreateReader(stream, Options);
-        var (remoteNodeId, remoteWindow) = await RunClientHandshakeAsync(stream, reader, credentials, timeout.Token);
-        IDisposable connection = credentials is null ? socket : new AuthenticatedUnixConnection(socket, credentials);
-        return new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
+        if (connected.AddressFamily != AddressFamily.Unix)
+          connected.NoDelay = true;
+        return await StartPeerAsync(connected, handler, timeout.Token);
       }
       catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
       {
@@ -106,14 +104,71 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
     catch (Exception ex)
     {
       SocketMetrics.HandshakeFailed("client", ex);
+      connected.Dispose();
+      throw;
+    }
+  }
+
+  async ValueTask<SocketPeer> ConnectUnixPeerAsync(
+      UnixDomainSocketEndPoint endpoint, ISocketPeerHandler handler, CancellationToken cancellationToken)
+  {
+    System.Net.Sockets.Socket socket = null;
+    try
+    {
+      ValidateFamily(AddressFamily.Unix);
+      using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+      timeout.CancelAfter(Options.HandshakeTimeout);
       try
       {
-        stream?.Dispose();
+        socket = new System.Net.Sockets.Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await socket.ConnectAsync(endpoint, timeout.Token);
+        return await StartPeerAsync(socket, handler, timeout.Token);
       }
-      finally
+      catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
       {
-        socket?.Dispose();
+        throw new SocketException((int)SocketError.TimedOut);
       }
+    }
+    catch (Exception ex)
+    {
+      SocketMetrics.HandshakeFailed("client", ex);
+      socket?.Dispose();
+      throw;
+    }
+  }
+
+  // Throws when this connector's options cannot be used on a connection of this family.
+  void ValidateFamily(AddressFamily family)
+  {
+    if (unixPeerAuthentication is not null)
+      UnixPeerAuthentication.Validate(family);
+    if (Options.EnableUnixFileDescriptors)
+      UnixDescriptorStream.Validate(family, Options.StreamFilter);
+  }
+
+  // The client side of the handshake on a connected socket, then its peer. On failure, closes the stream it
+  // made; the caller closes the socket.
+  async ValueTask<SocketPeer> StartPeerAsync(
+      System.Net.Sockets.Socket socket, ISocketPeerHandler handler, CancellationToken cancellationToken)
+  {
+    Stream stream = null;
+    try
+    {
+      var credentials = unixPeerAuthentication is null
+          ? null
+          : LinuxUnixSocket.GetPeerCredentials(socket, unixPeerAuthentication.IncludeSupplementaryGroups);
+      stream = Options.EnableUnixFileDescriptors
+          ? new UnixDescriptorStream(socket, Options.MaxHeldUnixFileDescriptors)
+          : new NetworkStream(socket, ownsSocket: true);
+      stream = await Options.StreamFilter.WrapClientAsync(stream, Options.NodeId, cancellationToken);
+      var reader = SocketPeer.CreateReader(stream, Options);
+      var (remoteNodeId, remoteWindow) = await RunClientHandshakeAsync(stream, reader, credentials, cancellationToken);
+      IDisposable connection = credentials is null ? socket : new AuthenticatedUnixConnection(socket, credentials);
+      return new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
+    }
+    catch
+    {
+      stream?.Dispose();
       throw;
     }
   }
@@ -205,6 +260,9 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
   async ValueTask<(string NodeId, int MessageWindow)> RunClientHandshakeAsync(
       Stream stream, SocketFrameReader reader, UnixPeerCredentials credentials, CancellationToken cancellationToken)
   {
+    // Set when this side offers file descriptors: the hello offers them and the challenge says whether the
+    // server takes part.
+    var descriptors = stream as UnixDescriptorStream;
     var writer = new SocketFrameWriter(
         stream,
         Options.MaxHandshakeFrameBytes);
@@ -217,6 +275,7 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
       Kind = SocketMessageKind.Event,
       Service = "socket",
       Operation = "hello",
+      Value = descriptors is null ? 0 : SocketWire.DescriptorOffer,
       Payload = SocketHandshakeJson.Codec.Serialize(hello)
     }, cancellationToken);
 
@@ -272,6 +331,8 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
     if (!ready.Ok)
       throw new SocketProtocolException(ready.ErrorCode ?? SocketProtocolError.Unauthorized, ready.ErrorMessage ?? "Handshake rejected.");
 
-    return (challengeAuth.RemoteNodeId, SocketPeer.ReadHandshakeWindow(ready));
+    var window = SocketPeer.ReadHandshakeWindow(ready);
+    descriptors?.FinishHandshake(challengeFrame.Value == SocketWire.DescriptorOffer);
+    return (challengeAuth.RemoteNodeId, window);
   }
 }

@@ -13,13 +13,17 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
 {
   readonly SocketFabricOptions Options = (options ?? new SocketFabricOptions()).Normalize();
   readonly List<SocketPeer> Peers = [];
-  readonly List<Task> PeerTasks = [];
   readonly Lock Sync = new();
+  // Cancelled when the listener is disposed: ends accepting and every handshake in progress.
+  readonly CancellationTokenSource Lifetime = new();
   System.Net.Sockets.Socket Listener;
   EndPoint BoundEndPoint;
-  CancellationTokenSource Lifetime;
   Task AcceptTask;
+  // Handshakes in progress, each holding a slot against MaxPendingHandshakes and MaxConnections; under Sync.
+  // A handshake that succeeds hands its slot to its peer, which counts as established from then on.
   int PendingHandshakes;
+  // Set by DisposeAsync while handshakes are in progress: completes once the last one has ended.
+  TaskCompletionSource HandshakesEnded;
   bool Disposed;
 
   public SocketListener(SocketFabricOptions options = null) : this(options, null)
@@ -56,8 +60,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       UnixDomainSocketEndPoint => ProtocolType.Unspecified,
       _ => throw new ArgumentException("Only IP and Unix domain endpoints are supported.", nameof(endpoint))
     };
-    if (unixPeerAuthentication is not null)
-      UnixPeerAuthentication.Validate(endpoint.AddressFamily);
+    ValidateFamily(endpoint.AddressFamily);
 
     var listener = new System.Net.Sockets.Socket(endpoint.AddressFamily, SocketType.Stream, protocol);
     try
@@ -88,7 +91,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         throw new ObjectDisposedException(nameof(SocketListener));
       if (Listener is null)
         throw new InvalidOperationException("Socket listener is not bound; call Bind first.");
-      if (Lifetime is not null)
+      if (AcceptTask is not null)
         throw new InvalidOperationException("Socket listener is already started.");
 
       Listener.Listen((int)SocketOptionName.MaxConnections); // the system's largest backlog, as TcpListener uses
@@ -156,8 +159,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       {
         throw new ArgumentException("An already-listening TCP or Unix domain stream socket is required.", nameof(listener));
       }
-      if (unixPeerAuthentication is not null)
-        UnixPeerAuthentication.Validate(listener.AddressFamily);
+      ValidateFamily(listener.AddressFamily);
       cancellationToken.ThrowIfCancellationRequested();
 
       Listener = listener;
@@ -176,6 +178,15 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
     return ValueTask.CompletedTask;
   }
 
+  // Throws when this listener's options cannot be used on a connection of this family.
+  void ValidateFamily(AddressFamily family)
+  {
+    if (unixPeerAuthentication is not null)
+      UnixPeerAuthentication.Validate(family);
+    if (Options.EnableUnixFileDescriptors)
+      UnixDescriptorStream.Validate(family, Options.StreamFilter);
+  }
+
   void EnsureUnbound()
   {
     if (Disposed)
@@ -187,17 +198,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   // Called under Sync once Listener is installed.
   void BeginAccepting(ISocketPeerHandler handler)
   {
-    Lifetime = new CancellationTokenSource();
-    try
-    {
-      AcceptTask = Task.Run(() => AcceptLoopAsync(handler ?? EmptySocketPeerHandler.Shared));
-    }
-    catch
-    {
-      Lifetime.Dispose();
-      Lifetime = null;
-      throw;
-    }
+    AcceptTask = Task.Run(() => AcceptLoopAsync(handler ?? EmptySocketPeerHandler.Shared));
   }
 
   async Task AcceptLoopAsync(ISocketPeerHandler handler)
@@ -213,20 +214,13 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         client = await listener.AcceptAsync(lifetime.Token);
         if (tcp)
           client.NoDelay = true;
-        if (!TryAdmit(client))
+        if (!TryAdmit(client, out _))
         {
           client = null;
           continue;
         }
 
-        var peerTask = Task.Run(() => AcceptPeerAsync(client, handler));
-        lock (Sync)
-          PeerTasks.Add(peerTask);
-        _ = peerTask.ContinueWith(task =>
-        {
-          lock (Sync)
-            PeerTasks.Remove(task);
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        _ = Task.Run(() => AcceptPeerAsync(client, handler));
       }
       catch (OperationCanceledException)
       {
@@ -244,25 +238,26 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
     }
   }
 
-  // Closes a new connection at once when the listener is at its limits, so unauthenticated peers
-  // cannot hold an unbounded number of handshakes (or connections) open.
-  bool TryAdmit(System.Net.Sockets.Socket client)
+  // Takes a handshake slot for a new connection, checking the limits and taking the slot in one step, so
+  // concurrent admissions cannot pass the limits together. Closes the connection at once when the listener is
+  // at its limits (so unauthenticated peers cannot hold an unbounded number of handshakes or connections
+  // open) or closed.
+  bool TryAdmit(System.Net.Sockets.Socket client, out string reason)
   {
-    int established;
     lock (Sync)
-      established = Peers.Count;
-
-    var pending = Volatile.Read(ref PendingHandshakes);
-    string reason = null;
-    if (pending >= Options.MaxPendingHandshakes)
-      reason = "Too many handshakes are in progress.";
-    else if ((long)established + pending >= Options.MaxConnections)
-      reason = "The listener is at its connection limit.";
-
-    if (reason is null)
     {
-      Interlocked.Increment(ref PendingHandshakes);
-      return true;
+      reason = Disposed
+          ? ListenerClosed
+          : PendingHandshakes >= Options.MaxPendingHandshakes
+              ? "Too many handshakes are in progress."
+              : (long)Peers.Count + PendingHandshakes >= Options.MaxConnections
+                  ? "The listener is at its connection limit."
+                  : null;
+      if (reason is null)
+      {
+        PendingHandshakes++;
+        return true;
+      }
     }
 
     ObservePeerAcceptFailed(client, new SocketProtocolException(SocketProtocolError.Overloaded, reason));
@@ -270,34 +265,117 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
     return false;
   }
 
+  const string ListenerClosed = "The listener is closed.";
+
+  // Gives back the slot of a handshake that failed, once its socket is closed.
+  void ReleaseHandshake()
+  {
+    TaskCompletionSource ended = null;
+    lock (Sync)
+    {
+      if (--PendingHandshakes == 0 && Disposed)
+        ended = HandshakesEnded;
+    }
+
+    ended?.TrySetResult();
+  }
+
+  /// <summary>
+  /// Runs the server side of the handshake on a stream socket that is already connected (one end of a socket
+  /// pair, a descriptor inherited from a parent process or received over another connection) and serves it
+  /// as a connection this listener accepted: it counts against MaxConnections and MaxPendingHandshakes, and
+  /// closes when the listener is disposed. The listener need not be bound or started. The other end runs
+  /// <see cref="SocketConnector.ConnectAsync(System.Net.Sockets.Socket, ISocketPeerHandler, CancellationToken)"/>.
+  /// The socket is the peer's from the call on, and is closed when the handshake fails; only argument errors,
+  /// thrown first, leave it to the caller. A handshake that HandshakeTimeout ends throws
+  /// SocketException(TimedOut); only the caller's own token throws OperationCanceledException.
+  /// </summary>
+  public async ValueTask<SocketPeer> AcceptAsync(
+      System.Net.Sockets.Socket connected,
+      ISocketPeerHandler handler,
+      CancellationToken cancellationToken = default)
+  {
+    SocketPeer.ValidateConnectedSocket(connected, nameof(connected));
+    ValidateFamily(connected.AddressFamily);
+    if (!TryAdmit(connected, out var refusal))
+    {
+      throw refusal == ListenerClosed
+          ? new ObjectDisposedException(nameof(SocketListener))
+          : new SocketProtocolException(SocketProtocolError.Overloaded, refusal);
+    }
+
+    if (connected.AddressFamily != AddressFamily.Unix)
+      connected.NoDelay = true;
+    return await HandshakeAsync(connected, handler ?? EmptySocketPeerHandler.Shared, cancellationToken);
+  }
+
+  // A connection the accept loop admitted.
   async Task AcceptPeerAsync(System.Net.Sockets.Socket client, ISocketPeerHandler handler)
   {
-    Stream stream = null;
-    var admitted = true;
     try
     {
-      using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token);
+      await HandshakeAsync(client, handler, CancellationToken.None);
+    }
+    catch
+    {
+      // Observed and closed by HandshakeAsync.
+    }
+  }
+
+  // The server side of the handshake on an admitted connection (its slot taken by TryAdmit), then its peer,
+  // tracked until it closes. Takes the socket over: on failure the attempt is observed, the socket closed,
+  // and only then the slot given back, so DisposeAsync never returns with a handshake's socket still open.
+  async ValueTask<SocketPeer> HandshakeAsync(
+      System.Net.Sockets.Socket client, ISocketPeerHandler handler, CancellationToken cancellationToken)
+  {
+    Stream stream = null;
+    var holdsSlot = true;
+    try
+    {
+      using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, cancellationToken);
       timeout.CancelAfter(Options.HandshakeTimeout);
-      var authentication = unixPeerAuthentication;
-      var credentials = authentication is null
-          ? null
-          : LinuxUnixSocket.GetPeerCredentials(client, authentication.IncludeSupplementaryGroups);
-      stream = new NetworkStream(client, ownsSocket: true);
-      stream = await Options.StreamFilter.WrapServerAsync(stream, Options.NodeId, timeout.Token);
-      var reader = SocketPeer.CreateReader(stream, Options);
-      var (remoteNodeId, remoteWindow) = await RunServerHandshakeAsync(stream, reader, credentials, timeout.Token);
-      IDisposable connection = credentials is null ? client : new AuthenticatedUnixConnection(client, credentials);
-      var peer = new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
-      lock (Sync)
-        Peers.Add(peer);
-      Interlocked.Decrement(ref PendingHandshakes);
-      admitted = false;
-      _ = Task.Run(async () =>
+      SocketPeer peer;
+      try
       {
-        await peer.Completion;
-        lock (Sync)
-          Peers.Remove(peer);
-      });
+        var authentication = unixPeerAuthentication;
+        var credentials = authentication is null
+            ? null
+            : LinuxUnixSocket.GetPeerCredentials(client, authentication.IncludeSupplementaryGroups);
+        stream = Options.EnableUnixFileDescriptors
+            ? new UnixDescriptorStream(client, Options.MaxHeldUnixFileDescriptors)
+            : new NetworkStream(client, ownsSocket: true);
+        stream = await Options.StreamFilter.WrapServerAsync(stream, Options.NodeId, timeout.Token);
+        var reader = SocketPeer.CreateReader(stream, Options);
+        var (remoteNodeId, remoteWindow) = await RunServerHandshakeAsync(stream, reader, credentials, timeout.Token);
+        IDisposable connection = credentials is null ? client : new AuthenticatedUnixConnection(client, credentials);
+        peer = new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
+      }
+      catch (OperationCanceledException) when (Lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+      {
+        throw new ObjectDisposedException(nameof(SocketListener));
+      }
+      catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+      {
+        throw new SocketException((int)SocketError.TimedOut);
+      }
+
+      lock (Sync)
+      {
+        if (!Disposed)
+        {
+          // Established from now on: the handshake's slot becomes the peer's, in the same step.
+          Peers.Add(peer);
+          PendingHandshakes--;
+          holdsSlot = false;
+          ForgetWhenClosed(peer);
+        }
+      }
+
+      if (!holdsSlot)
+        return peer;
+      // Disposed meanwhile, and its closing may have run past this peer already.
+      await peer.DisposeAsync();
+      throw new ObjectDisposedException(nameof(SocketListener));
     }
     catch (Exception ex)
     {
@@ -310,12 +388,23 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       {
         client.Dispose();
       }
+      throw;
     }
     finally
     {
-      if (admitted)
-        Interlocked.Decrement(ref PendingHandshakes);
+      if (holdsSlot)
+        ReleaseHandshake();
     }
+  }
+
+  void ForgetWhenClosed(SocketPeer peer)
+  {
+    _ = Task.Run(async () =>
+    {
+      await peer.Completion;
+      lock (Sync)
+        Peers.Remove(peer);
+    });
   }
 
   void ObserveListenerAcceptFailed(Exception exception)
@@ -359,12 +448,15 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   async ValueTask<(string NodeId, int MessageWindow)> RunServerHandshakeAsync(
       Stream stream, SocketFrameReader reader, UnixPeerCredentials credentials, CancellationToken cancellationToken)
   {
+    // Set when this side offers file descriptors: they are used when the hello offers them too.
+    var descriptors = stream as UnixDescriptorStream;
     var writer = new SocketFrameWriter(
         stream,
         Options.MaxHandshakeFrameBytes);
     var frame = await reader.ReadAsync(cancellationToken);
     if (frame is null)
       throw new SocketProtocolException(SocketProtocolError.ConnectionClosed, "Connection closed during handshake.");
+    var descriptorsAgreed = descriptors is not null && frame.Value == SocketWire.DescriptorOffer;
     if (frame.Kind != SocketMessageKind.Event
         || !string.Equals(frame.Service, "socket", StringComparison.Ordinal)
         || !string.Equals(frame.Operation, "hello", StringComparison.Ordinal))
@@ -389,6 +481,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         Service = "socket",
         Operation = "challenge",
         Ok = true,
+        Value = descriptorsAgreed ? SocketWire.DescriptorOffer : 0,
         Payload = SocketHandshakeJson.Codec.Serialize(challenge)
       }, cancellationToken);
 
@@ -424,6 +517,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         Ok = true,
         Value = Options.MaxQueuedHandlers
       }, cancellationToken);
+      descriptors?.FinishHandshake(descriptorsAgreed);
       return (auth.RemoteNodeId, remoteWindow);
     }
     catch (SocketProtocolException ex)
@@ -446,19 +540,21 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   public async ValueTask DisposeAsync()
   {
     System.Net.Sockets.Socket listener;
-    CancellationTokenSource lifetime;
     Task acceptTask;
+    TaskCompletionSource handshakesEnded = null;
     lock (Sync)
     {
       if (Disposed)
         return;
       Disposed = true;
       listener = Listener;
-      lifetime = Lifetime;
       acceptTask = AcceptTask;
+      // No handshake starts from now on (TryAdmit refuses), so this completes once those in progress end.
+      if (PendingHandshakes > 0)
+        handshakesEnded = HandshakesEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    lifetime?.Cancel();
+    Lifetime.Cancel();
     listener?.Dispose();
     if (acceptTask is not null)
     {
@@ -471,28 +567,11 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       }
     }
 
-    Task[] peerTasks;
-    lock (Sync)
-      peerTasks = [.. PeerTasks];
-
-    // Established peers close while pending handshakes are still unwinding.
+    // Established peers close while the handshakes in progress, cancelled above, unwind: each of those
+    // closes its socket, or its peer if it finished meanwhile, before it ends.
     await CloseEstablishedPeersAsync();
-
-    if (peerTasks.Length > 0)
-    {
-      try
-      {
-        await Task.WhenAll(peerTasks);
-      }
-      catch
-      {
-      }
-
-      // A handshake that finished during shutdown may have added a peer after the first close.
-      await CloseEstablishedPeersAsync();
-    }
-
-    lifetime?.Dispose();
+    if (handshakesEnded is not null)
+      await handshakesEnded.Task;
   }
 
   async ValueTask CloseEstablishedPeersAsync()

@@ -1,3 +1,4 @@
+using PureGate.Socket.Framing;
 using PureGate.Socket.Observability;
 using PureGate.Socket.Security;
 using PureGate.Socket.Serialization;
@@ -10,6 +11,8 @@ public sealed class SocketFabricOptions
   // Sent in the handshake so peers built from mismatched sources fail at connect time.
   public const int CurrentProtocolVersion = 1;
   const int MaxWindowLimit = 512 * 1024 * 1024;
+  // Longer than any timer can be armed for is as good as forever.
+  static readonly TimeSpan MaxWriteStallTimeout = TimeSpan.FromDays(24);
 
   public string NodeId { get; init; } = Environment.MachineName;
   public int MaxFrameSizeBytes { get; init; } = 1024 * 1024;
@@ -63,6 +66,14 @@ public sealed class SocketFabricOptions
   // the default is 0: Linux tunes its buffers automatically, and setting them turns that tuning off.
   public int SocketBufferBytes { get; init; } = OperatingSystem.IsWindows() ? 1024 * 1024 : 0;
 
+  // Unix file descriptor passing (SCM_RIGHTS) with requests and replies: offered in the handshake and used
+  // when both ends enable it (SocketPeer.SupportsUnixFileDescriptors). Needs Linux, a Unix domain endpoint
+  // and no StreamFilter; listening or connecting otherwise throws. Off by default.
+  public bool EnableUnixFileDescriptors { get; init; }
+  // Received descriptors one connection holds before the application takes them, in requests being handled
+  // and in replies not yet disposed. A message whose descriptors do not fit is refused with overloaded.
+  public int MaxHeldUnixFileDescriptors { get; init; } = 128;
+
   // Longest gap allowed between two stream chunks once a stream has started. The open timeout only
   // covers the time until the stream starts.
   public TimeSpan StreamIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
@@ -84,6 +95,11 @@ public sealed class SocketFabricOptions
   public SocketEventOrdering EventOrdering { get; init; } = SocketEventOrdering.Sequential;
   public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(15);
   public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
+  // Longest one socket write may wait for the remote to read. A remote that stops reading makes this side's
+  // writes back up; once one has waited this long, the connection closes with a timeout. IdleTimeout only
+  // sees what arrives, so a remote that keeps sending but stops reading is caught only here. Zero, the
+  // default, waits as long as the connection lives.
+  public TimeSpan WriteStallTimeout { get; init; }
   public ISocketMessageCodec Codec { get; init; } = JsonSocketMessageCodec.Shared;
   public ISocketAuthenticator Authenticator { get; init; } = NoSocketAuthenticator.Shared;
   public ISocketAuthorizer Authorizer { get; init; } = NoSocketAuthorizer.Shared;
@@ -111,7 +127,7 @@ public sealed class SocketFabricOptions
     return new SocketFabricOptions
     {
       NodeId = string.IsNullOrWhiteSpace(NodeId) ? Environment.MachineName : NodeId.Trim(),
-      MaxFrameSizeBytes = Math.Clamp(MaxFrameSizeBytes, 1024, 128 * 1024 * 1024),
+      MaxFrameSizeBytes = Math.Clamp(MaxFrameSizeBytes, 1024, SocketWire.MaxFrameBytes),
       MaxDecompressedPayloadSizeBytes = Math.Clamp(MaxDecompressedPayloadSizeBytes, 1024, 1024 * 1024 * 1024),
       MaxChunkPayloadBytes = Math.Clamp(MaxChunkPayloadBytes, 1, Math.Max(1, MaxFrameSizeBytes / 4)),
       MaxChunkedMessages = Math.Clamp(MaxChunkedMessages, 1, 100_000),
@@ -131,10 +147,12 @@ public sealed class SocketFabricOptions
       IdempotencyTtl = IdempotencyTtl <= TimeSpan.Zero ? TimeSpan.FromMinutes(10) : IdempotencyTtl,
       ChunkTimeout = ChunkTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(30) : ChunkTimeout,
       HandshakeTimeout = HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(5) : HandshakeTimeout,
-      MaxHandshakeFrameBytes = Math.Clamp(MaxHandshakeFrameBytes, 1024, Math.Clamp(MaxFrameSizeBytes, 1024, 128 * 1024 * 1024)),
+      MaxHandshakeFrameBytes = Math.Clamp(MaxHandshakeFrameBytes, 1024, Math.Clamp(MaxFrameSizeBytes, 1024, SocketWire.MaxFrameBytes)),
       MaxPendingHandshakes = Math.Max(1, MaxPendingHandshakes),
       MaxConnections = Math.Max(1, MaxConnections),
       SocketBufferBytes = Math.Clamp(SocketBufferBytes, 0, 64 * 1024 * 1024),
+      EnableUnixFileDescriptors = EnableUnixFileDescriptors,
+      MaxHeldUnixFileDescriptors = Math.Clamp(MaxHeldUnixFileDescriptors, SocketWire.MaxDescriptorsPerFrame, 1 << 20),
       StreamIdleTimeout = StreamIdleTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(30) : StreamIdleTimeout,
       LivenessProbeTimeout = LivenessProbeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(5) : LivenessProbeTimeout,
       IncludeExceptionDetails = IncludeExceptionDetails,
@@ -142,6 +160,9 @@ public sealed class SocketFabricOptions
       EventOrdering = Enum.IsDefined(EventOrdering) ? EventOrdering : SocketEventOrdering.Sequential,
       HeartbeatInterval = heartbeatInterval,
       IdleTimeout = idleTimeout,
+      WriteStallTimeout = WriteStallTimeout <= TimeSpan.Zero
+          ? TimeSpan.Zero
+          : WriteStallTimeout > MaxWriteStallTimeout ? MaxWriteStallTimeout : WriteStallTimeout,
       Codec = Codec ?? JsonSocketMessageCodec.Shared,
       Authenticator = Authenticator ?? NoSocketAuthenticator.Shared,
       Authorizer = Authorizer ?? NoSocketAuthorizer.Shared,

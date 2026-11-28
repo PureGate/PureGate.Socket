@@ -31,6 +31,28 @@ static class SocketWire
   public const int MaxMethods = 4096;
   public const int MaxMethodNameBytes = 1024;
 
+  // Largest frame body any connection allows: SocketFabricOptions.MaxFrameSizeBytes is clamped to it.
+  public const int MaxFrameBytes = 128 * 1024 * 1024;
+
+  // Unix file descriptors (docs/PROTOCOL.md, "Unix file descriptors"). On a connection that negotiated
+  // them, the top bits of a frame's length prefix count the descriptors sent with the frame and the rest
+  // is the body length.
+  public const int DescriptorCountShift = 28;
+  public const int FrameLengthMask = (1 << DescriptorCountShift) - 1;
+  public const int MaxDescriptorsPerFrame = 15;
+  // Fails to compile if a frame body could ever need the bits that count descriptors.
+  const uint MaxFrameFitsBesideDescriptorCount = FrameLengthMask - MaxFrameBytes;
+  // The value of hello (an offer) and of challenge (an acceptance): "PGD1".
+  public const int DescriptorOffer = 0x50474431;
+  // The value of a Request that may carry descriptors and accepts them in its reply.
+  public const int DescriptorRequest = 1;
+
+  // Whether a received frame may carry descriptors: a descriptor request, or a successful reply to one.
+  public static bool MayCarryDescriptors(SocketFrame frame) =>
+      frame.MessageId > 0
+      && (frame.Kind == SocketMessageKind.Response && frame.Ok
+          || frame.Kind == SocketMessageKind.Request && frame.Value == DescriptorRequest && frame.IdempotencyKey.Length == 0);
+
   static readonly string[] KnownErrorCodes =
   [
     SocketProtocolError.Timeout,

@@ -87,13 +87,15 @@ sealed class SocketFrameWriter(
     var method = PlanMethod(frame, allowDefinition: true);
     var layout = HeaderLayout.For(frame, flags, method);
     var bodyLength = (long)layout.Length + payload.Length;
+    var descriptors = (frame as DescriptorFrame)?.SendDescriptors?.Count ?? 0;
     if (bodyLength <= maxFrameSizeBytes)
     {
       // The header into one span, then the payload copied across as many buffer segments as it needs, so a
-      // large frame never needs a buffer of its own size.
+      // large frame never needs a buffer of its own size. The length prefix also counts the descriptors sent
+      // with the frame (zero on connections without them).
       var headerSize = 4 + layout.Length;
       var span = Target.GetSpan(headerSize);
-      BinaryPrimitives.WriteInt32BigEndian(span, (int)bodyLength);
+      BinaryPrimitives.WriteInt32BigEndian(span, (int)bodyLength | descriptors << SocketWire.DescriptorCountShift);
       var offset = 4;
       layout.Write(span, ref offset, frame);
       Target.Advance(headerSize);
@@ -106,6 +108,8 @@ sealed class SocketFrameWriter(
 
     if (frame.Kind == SocketMessageKind.Chunk)
       throw new SocketProtocolException(SocketProtocolError.PayloadTooLarge, "Frame exceeds the configured maximum size.");
+    if (descriptors != 0)
+      throw new SocketProtocolException(SocketProtocolError.PayloadTooLarge, "A message carrying file descriptors must fit in one frame.");
 
     // Sent in chunks. Names are sent literally rather than defined: a definition must reach the receiver
     // before any frame that references it, and keeping chunked messages out of the table means that

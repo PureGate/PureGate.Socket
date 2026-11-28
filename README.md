@@ -22,6 +22,7 @@ Everything two .NET services need to talk over one long-lived connection, in a s
 - Pull-based binary streams of any size
 - Batches: many requests or events in one round trip
 - Both ends are peers: a server calls its clients as easily as they call it
+- Unix file descriptors passed with requests and replies, on Linux
 - Large messages chunked automatically, with optional Brotli compression
 
 **Under load**
@@ -32,7 +33,7 @@ Everything two .NET services need to talk over one long-lived connection, in a s
 
 **When things fail**
 - Deadlines travel with the request, and cancelling a call cancels the remote handler
-- Half-open connections detected in seconds
+- Half-open connections detected in seconds, and peers that stop reading cut off (`WriteStallTimeout`)
 - A client that reconnects on its own, by IP address, host name, or Unix socket path
 - Idempotent retries that the server runs once
 
@@ -139,6 +140,60 @@ kernel credentials. With `SocketClient`, set `SocketClientOptions.UnixPeerAuthen
 check the kernel identity against the protocol node ID. After the handshake, handlers and authorizers can
 read the snapshot from `SocketPeer.UnixPeerCredentials`.
 
+### Sockets you already have
+
+`SocketConnector.ConnectAsync(Socket)` and `SocketListener.AcceptAsync(Socket)` run a connection over a
+socket that is already connected: one end of a `socketpair` shared with a child process, a descriptor
+inherited from a parent, or one received with `TakeFileDescriptors` and `LinuxUnixSocket.AdoptSocket`.
+One end takes the client side, the other the server side. A listener doesn't need to be bound or started
+for `AcceptAsync`; it closes what it accepted when it is disposed, and counts it against `MaxConnections`.
+
+```csharp
+// The child process: the descriptor number came in its environment.
+var socket = new Socket(new SafeSocketHandle((IntPtr)fd, ownsHandle: true));
+await using var peer = await new SocketConnector(options).ConnectAsync(socket, handler);
+
+// The parent process, on its own end of the pair
+var child = await listener.AcceptAsync(parentEnd, handler);
+```
+
+The socket belongs to the connection from the call on, and is closed if the handshake fails. Only an
+argument error, thrown first, leaves it to you.
+
+### Passing file descriptors
+
+On Linux Unix domain connections, set `EnableUnixFileDescriptors` on both ends to pass file descriptors
+(sockets, memfds, files, pipes) with requests and their replies. Both ends must enable it, and the
+connection must not use a `StreamFilter`. `SocketPeer.SupportsUnixFileDescriptors` tells whether a
+connection passes them. Other traffic on the connection keeps its full throughput; only waking an idle
+connection costs one more system call.
+
+```csharp
+var options = new SocketFabricOptions { EnableUnixFileDescriptors = true };
+
+// Requester: the handles are borrowed, not duplicated, and may be disposed as soon as the call returns.
+using var reply = await peer.RequestWithFileDescriptorsAsync("login", "hand-over", state, [connection.SafeHandle]);
+if (reply.Result.Succeeded)
+{
+  using var memory = reply.TakeFileDescriptors().Single();   // yours to dispose
+}
+
+// Handler
+public ValueTask<SocketResponse> HandleRequestAsync(SocketPeer peer, SocketRequest request, CancellationToken token)
+{
+  var socket = LinuxUnixSocket.AdoptSocket(request.TakeFileDescriptors().Single());   // no duplicate
+  using var memory = CreateSharedMemory();
+  return ValueTask.FromResult(SocketResponse.SuccessWithFileDescriptors(peer.Codec, "taken", [memory]));
+}
+```
+
+A request carries at most 15 descriptors and so does its reply. Only requests sent with
+`RequestWithFileDescriptorsAsync` accept descriptors in the reply (`SocketRequest.AcceptsFileDescriptors`).
+Such a request is never chunked, so it and its reply must each fit in one frame (`MaxFrameSizeBytes`).
+Descriptors a handler does not take are closed when it returns. Dispose the reply to close any you did
+not take. A connection holds at most `MaxHeldUnixFileDescriptors` received descriptors that the
+application has not taken; a message that brings more is refused with `overloaded`.
+
 For applications with their own wire format, `PureGate.Socket.Linux.LinuxUnixSocket.TrySend` and
 `TryReceive` offer nonblocking `SCM_RIGHTS` file descriptor passing. Use them on sockets whose reads
 and writes your application owns. After a positive partial send, send the remaining payload without
@@ -160,6 +215,27 @@ public ValueTask HandleEventAsync(SocketPeer peer, SocketEvent socketEvent, Canc
   return ValueTask.CompletedTask;
 }
 ```
+
+`SendEventAsync` waits while the remote has no room for another message. A caller that must never wait,
+such as an event loop's own thread or a daemon feeding many clients, uses `TrySendEvent`. It sends at once,
+or returns `false` and queues nothing. Keep what you wanted to say, merging it with whatever comes next,
+and send it once `WaitForEventRoomAsync` completes:
+
+```csharp
+if (!peer.TrySendEvent("shell", "state", snapshot))
+{
+  pending = true;   // the next snapshot replaces this one
+  _ = ResumeAsync();
+}
+
+async Task ResumeAsync()
+{
+  await peer.WaitForEventRoomAsync();   // throws once the connection closes
+  post(SendPendingState);               // back on the loop's thread
+}
+```
+
+An event sent this way must fit in one frame (`MaxFrameSizeBytes`).
 
 ### Streams
 
@@ -325,6 +401,8 @@ Every limit is an option on `SocketFabricOptions`.
 | `HeartbeatInterval` / `IdleTimeout` | 15 s / 45 s | Detection of dead connections |
 | `MaxPendingHandshakes` / `MaxConnections` | 256 / unlimited | What a listener admits |
 | `SocketBufferBytes` | 1 MB on Windows, system default elsewhere | Kernel buffers for TCP sockets created by the library |
+| `MaxHeldUnixFileDescriptors` | 128 | Received file descriptors a connection holds before the application takes them |
+| `WriteStallTimeout` | off | How long one socket write may wait for a remote that stopped reading before the connection closes |
 
 ## Documentation
 

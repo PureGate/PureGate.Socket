@@ -105,18 +105,29 @@ sealed class SocketWriteBatch
     Length += segment.Count;
   }
 
-  // Writes the segments in order, each in one socket write.
-  public ValueTask WriteToAsync(Stream stream, CancellationToken cancellationToken)
+  // Writes the segments in order, each in one socket write. stall, when set, watches each write that has to
+  // wait for the remote.
+  public ValueTask WriteToAsync(Stream stream, SocketWriteStall stall, CancellationToken cancellationToken)
   {
-    return Segments.Count == 1
-        ? stream.WriteAsync(Segments[0].AsMemory(), cancellationToken)
-        : WriteAllAsync(stream, cancellationToken);
+    if (Segments.Count != 1)
+      return WriteAllAsync(stream, stall, cancellationToken);
+
+    var write = stream.WriteAsync(Segments[0].AsMemory(), cancellationToken);
+    return stall is null || write.IsCompletedSuccessfully ? write : stall.WatchAsync(write);
   }
 
-  async ValueTask WriteAllAsync(Stream stream, CancellationToken cancellationToken)
+  async ValueTask WriteAllAsync(Stream stream, SocketWriteStall stall, CancellationToken cancellationToken)
   {
     foreach (var segment in Segments)
-      await stream.WriteAsync(segment.AsMemory(), cancellationToken);
+    {
+      var write = stream.WriteAsync(segment.AsMemory(), cancellationToken);
+      if (write.IsCompletedSuccessfully)
+        continue;
+      if (stall is null)
+        await write;
+      else
+        await stall.WatchAsync(write);
+    }
   }
 
   // Returns the segments to the pool and empties the batch.
@@ -126,5 +137,25 @@ sealed class SocketWriteBatch
       ArrayPool<byte>.Shared.Return(segment.Array);
     Segments.Clear();
     Length = 0;
+  }
+}
+
+// SocketFabricOptions.WriteStallTimeout: a timer armed while one socket write waits for the remote to read.
+// When it fires, the connection closes, which also ends the write. A write that finishes stops it.
+sealed class SocketWriteStall(TimeSpan timeout, Action stalled)
+{
+  readonly Timer Timer = new(static state => ((Action)state)(), stalled, Timeout.Infinite, Timeout.Infinite);
+
+  public async ValueTask WatchAsync(ValueTask write)
+  {
+    Timer.Change(timeout, Timeout.InfiniteTimeSpan);
+    try
+    {
+      await write;
+    }
+    finally
+    {
+      Timer.Change(Timeout.Infinite, Timeout.Infinite);
+    }
   }
 }

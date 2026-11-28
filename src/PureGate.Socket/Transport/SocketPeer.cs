@@ -20,6 +20,8 @@ public sealed partial class SocketPeer : IAsyncDisposable
   // Owns the connected socket and is disposed when the peer closes.
   readonly IDisposable Connection;
   readonly Stream Stream;
+  // The same stream, on a connection that offers file descriptors; null otherwise.
+  readonly UnixDescriptorStream DescriptorStream;
   readonly SocketFabricOptions Options;
   readonly ISocketPeerHandler Handler;
   readonly SocketFrameReader Reader;
@@ -57,6 +59,7 @@ public sealed partial class SocketPeer : IAsyncDisposable
   {
     Connection = connection;
     Stream = stream;
+    DescriptorStream = stream as UnixDescriptorStream;
     LocalNodeId = localNodeId ?? string.Empty;
     RemoteNodeId = remoteNodeId ?? string.Empty;
     Options = options.Normalize();
@@ -64,6 +67,11 @@ public sealed partial class SocketPeer : IAsyncDisposable
     MessageCredits = new MessageCredits(remoteMessageWindow, LaneMap?.CreditReserve(remoteMessageWindow) ?? 0);
     LanePools = CreateLanePools(LaneMap);
     MemoryBudget = new SocketMemoryBudget(Options.MaxConnectionMemoryBytes);
+    if (Options.WriteStallTimeout > TimeSpan.Zero)
+    {
+      WriteStall = new SocketWriteStall(Options.WriteStallTimeout, () => _ = CloseAsync(new SocketProtocolException(
+          SocketProtocolError.Timeout, "The remote stopped reading: a write waited longer than WriteStallTimeout.")).AsTask());
+    }
     Handler = handler ?? EmptySocketPeerHandler.Shared;
     Reader = reader ?? throw new ArgumentNullException(nameof(reader));
     Reader.MaxFrameSizeBytes = Options.MaxFrameSizeBytes;
@@ -125,6 +133,18 @@ public sealed partial class SocketPeer : IAsyncDisposable
 
     socket.SendBufferSize = bytes;
     socket.ReceiveBufferSize = bytes;
+  }
+
+  // Checks a connected socket before it is taken over (SocketConnector.ConnectAsync and
+  // SocketListener.AcceptAsync): a connected TCP or Unix domain stream socket. A socket made from a
+  // descriptor (a socket pair's end, an inherited or received one) reports Connected as well.
+  internal static void ValidateConnectedSocket(System.Net.Sockets.Socket connected, string parameterName)
+  {
+    ArgumentNullException.ThrowIfNull(connected, parameterName);
+    if (connected.SocketType != SocketType.Stream
+        || connected.AddressFamily is not (AddressFamily.Unix or AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+        || !connected.Connected)
+      throw new ArgumentException("A connected TCP or Unix domain stream socket is required.", parameterName);
   }
 
   internal static SocketFrameReader CreateReader(Stream stream, SocketFabricOptions options)

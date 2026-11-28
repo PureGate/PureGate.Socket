@@ -144,7 +144,7 @@ public sealed partial class SocketPeer
     }
 
     var messageId = Interlocked.Increment(ref NextMessageId);
-    var pending = RentPendingRequest(messageId, pooledResponse);
+    var pending = RentPendingRequest(messageId, pooledResponse, acceptsFileDescriptors: frame.Value == SocketWire.DescriptorRequest);
     var sentTicks = Environment.TickCount64;
     var effectiveTimeout = timeout <= TimeSpan.Zero ? Options.RequestTimeout : timeout;
     var requestTimeout = RentRequestCancellation();

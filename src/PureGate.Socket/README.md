@@ -12,6 +12,10 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 - Raw payload bytes without JSON/base64 envelope overhead.
 - Pipe-backed frame reading and writing.
 - Bidirectional request/response.
+- Unix file descriptor passing with requests and replies on Linux (`EnableUnixFileDescriptors`).
+- Connections over already-connected sockets: socket pairs, inherited or received descriptors.
+- Events sent without waiting (`TrySendEvent`, `WaitForEventRoomAsync`).
+- Connections whose remote stops reading closed after `WriteStallTimeout`.
 - Pull-based streaming requests.
 - Wire-level request batching.
 - Fire-and-forget event frames, handled in order per connection by default (`EventOrdering`).
