@@ -5,5 +5,8 @@ internal sealed class AuthenticatedUnixConnection(IDisposable connection, UnixPe
 {
   internal UnixPeerCredentials Credentials { get; } = credentials;
 
-  public void Dispose() => connection.Dispose();
+  // The connected socket.
+  internal IDisposable Connection { get; } = connection;
+
+  public void Dispose() => Connection.Dispose();
 }

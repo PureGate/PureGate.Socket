@@ -14,8 +14,10 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   readonly SocketFabricOptions Options = (options ?? new SocketFabricOptions()).Normalize();
   readonly List<SocketPeer> Peers = [];
   readonly Lock Sync = new();
-  // Cancelled when the listener is disposed: ends accepting and every handshake in progress.
+  // Cancelled when the listener is disposed: ends every handshake in progress.
   readonly CancellationTokenSource Lifetime = new();
+  // Cancelled by StopAcceptingAsync and DisposeAsync: ends the accept loop.
+  readonly CancellationTokenSource Accepting = new();
   System.Net.Sockets.Socket Listener;
   EndPoint BoundEndPoint;
   Task AcceptTask;
@@ -25,6 +27,8 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   // Set by DisposeAsync while handshakes are in progress: completes once the last one has ended.
   TaskCompletionSource HandshakesEnded;
   bool Disposed;
+  // Set by StopAcceptingAsync: the listener cannot be bound or started from then on.
+  bool StoppedAccepting;
 
   public SocketListener(SocketFabricOptions options = null) : this(options, null)
   {
@@ -89,6 +93,8 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
     {
       if (Disposed)
         throw new ObjectDisposedException(nameof(SocketListener));
+      if (StoppedAccepting)
+        throw new InvalidOperationException(StoppedAcceptingMessage);
       if (Listener is null)
         throw new InvalidOperationException("Socket listener is not bound; call Bind first.");
       if (AcceptTask is not null)
@@ -191,9 +197,13 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   {
     if (Disposed)
       throw new ObjectDisposedException(nameof(SocketListener));
+    if (StoppedAccepting)
+      throw new InvalidOperationException(StoppedAcceptingMessage);
     if (Listener is not null)
       throw new InvalidOperationException("Socket listener is already bound.");
   }
+
+  const string StoppedAcceptingMessage = "Socket listener has stopped accepting connections.";
 
   // Called under Sync once Listener is installed.
   void BeginAccepting(ISocketPeerHandler handler)
@@ -204,14 +214,14 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
   async Task AcceptLoopAsync(ISocketPeerHandler handler)
   {
     var listener = Listener;
-    var lifetime = Lifetime;
+    var accepting = Accepting;
     var tcp = listener.AddressFamily != AddressFamily.Unix;
-    while (!lifetime.IsCancellationRequested)
+    while (!accepting.IsCancellationRequested)
     {
       System.Net.Sockets.Socket client = null;
       try
       {
-        client = await listener.AcceptAsync(lifetime.Token);
+        client = await listener.AcceptAsync(accepting.Token);
         if (tcp)
           client.NoDelay = true;
         if (!TryAdmit(client, out _))
@@ -230,7 +240,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       catch (Exception ex)
       {
         client?.Dispose();
-        if (lifetime.IsCancellationRequested)
+        if (accepting.IsCancellationRequested)
           break;
 
         ObserveListenerAcceptFailed(ex);
@@ -543,8 +553,46 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
     }
   }
 
-  // Works in every state (never bound, bound, started) and releases the port. Only the first call does the
-  // work; later calls, including concurrent ones, return at once.
+  /// <summary>
+  /// Stops taking new connections and keeps the ones it has, as a server does while it drains: closes the
+  /// listening socket and ends the accept loop, so the operating system refuses new connection attempts at once
+  /// (those still waiting in the listen backlog are reset), while established peers and the handshakes in
+  /// progress carry on. DisposeAsync still closes them all. Completes once the accept loop has ended: no
+  /// connection is accepted from it after that. The listener cannot be bound or started again;
+  /// <see cref="AcceptAsync(System.Net.Sockets.Socket, ISocketPeerHandler, CancellationToken)"/> still serves
+  /// the sockets it is handed, and <see cref="LocalEndPoint"/> is still reported. The file of a Unix domain
+  /// socket the listener bound is removed here, as .NET removes it when the socket closes. A socket given to
+  /// <see cref="StartFromListenerAsync"/> is closed too, and its file left to whoever supplied it; while another
+  /// process still holds that socket open, it keeps listening. Can be called in any state, more than once, and
+  /// concurrently with accepts and with DisposeAsync; after DisposeAsync it does nothing.
+  /// </summary>
+  public async ValueTask StopAcceptingAsync()
+  {
+    System.Net.Sockets.Socket listener;
+    Task acceptTask;
+    lock (Sync)
+    {
+      StoppedAccepting = true;
+      listener = Listener;
+      acceptTask = AcceptTask;
+    }
+
+    Accepting.Cancel();
+    listener?.Dispose();
+    if (acceptTask is not null)
+    {
+      try
+      {
+        await acceptTask;
+      }
+      catch
+      {
+      }
+    }
+  }
+
+  // Works in every state (never bound, bound, started, stopped accepting) and releases the port. Only the first
+  // call does the work; later calls, including concurrent ones, return at once.
   public async ValueTask DisposeAsync()
   {
     System.Net.Sockets.Socket listener;
@@ -562,6 +610,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         handshakesEnded = HandshakesEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
+    Accepting.Cancel();
     Lifetime.Cancel();
     listener?.Dispose();
     if (acceptTask is not null)

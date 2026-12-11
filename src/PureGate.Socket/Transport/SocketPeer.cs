@@ -58,6 +58,7 @@ public sealed partial class SocketPeer : IAsyncDisposable
       ISocketPeerHandler handler)
   {
     Connection = connection;
+    (LocalEndPoint, RemoteEndPoint) = ReadEndPoints(connection);
     Stream = stream;
     DescriptorStream = stream as UnixDescriptorStream;
     LocalNodeId = localNodeId ?? string.Empty;

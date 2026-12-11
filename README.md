@@ -130,7 +130,8 @@ await using var client = new SocketClient(endpoint, handler: null, options: clie
 ```
 
 Read the listener address through `LocalEndPoint`. The listener uses .NET's normal socket-path cleanup
-for paths it binds. If a path already exists, binding fails and the service owner can handle recovery.
+for paths it binds: the file goes when the listening socket closes, at `StopAcceptingAsync` or
+`DisposeAsync`. If a path already exists, binding fails and the service owner can handle recovery.
 With socket activation, pass the already-listening `Socket` to `StartFromListenerAsync`. The listener
 takes ownership on success. Whoever supplied the socket controls how its pathname is managed.
 
@@ -138,7 +139,8 @@ On Linux, pass a `UnixPeerAuthentication` policy to the listener or connector co
 kernel credentials. With `SocketClient`, set `SocketClientOptions.UnixPeerAuthentication`. Set
 `IncludeSupplementaryGroups` if you need them and use `AuthorizePeerAsync` to
 check the kernel identity against the protocol node ID. After the handshake, handlers and authorizers can
-read the snapshot from `SocketPeer.UnixPeerCredentials`.
+read the snapshot from `SocketPeer.UnixPeerCredentials`. It is how a server tells its Unix clients apart:
+a connecting socket usually has no address, so their `SocketPeer.RemoteEndPoint` is null.
 
 ### Sockets you already have
 
@@ -279,6 +281,14 @@ await using var hub = new SocketListener(new SocketFabricOptions { NodeId = "hub
 var status = await registry.RequestAsync<StatusQuery, Status>("web-1", "health", "status", new StatusQuery());
 ```
 
+### Connection addresses
+
+`SocketPeer.RemoteEndPoint` and `LocalEndPoint` are the addresses of a connection's two ends, for listing
+sessions or limiting attempts per client address. They are read once, when the connection is established, and
+are still there after it closes. Over TCP they are `IPEndPoint`s, under TLS too. Over a Unix domain socket only
+a bound socket has an address, which is usually just the listener's path: the server's `LocalEndPoint` and the
+client's `RemoteEndPoint`. The other two are null, and all four are null on a socket pair.
+
 ### Handlers that call back the peer they serve
 
 Each connection runs at most `MaxConcurrentHandlers` handlers at once, and a handler holds its slot until it returns. That allows a deadlock: node A's handler for a request from B calls B and waits for the answer, while B's handlers do the same to A. Once every handler on both sides is waiting, each callback is queued behind the handlers waiting for it, and every call runs into its timeout. A higher limit only moves the point where this happens.
@@ -304,6 +314,19 @@ await peer.WaitForHandlersAsync(); // every handler callback has returned, OnDis
 ```
 
 Don't await `WaitForHandlersAsync` from one of the connection's own handlers: it would wait for that handler.
+
+To drain a server, stop taking connections first and let the open ones finish their work:
+
+```csharp
+await listener.StopAcceptingAsync(); // new connection attempts are refused from here on
+// ... wait for the work in progress
+await listener.DisposeAsync();       // closes the connections that are left
+```
+
+`StopAcceptingAsync` closes the listening socket, so the operating system refuses new connections at once, while
+the connections already established and the handshakes in progress carry on. It can be called more than once
+and at any time, and the listener can't be started again after it. A socket passed to `StartFromListenerAsync`
+is closed too, but keeps listening while another process, such as a supervisor, still holds it open.
 
 ### Timeouts, retries and idempotency
 

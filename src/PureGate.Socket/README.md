@@ -14,6 +14,8 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 - Bidirectional request/response.
 - Unix file descriptor passing with requests and replies on Linux (`EnableUnixFileDescriptors`).
 - Connections over already-connected sockets: socket pairs, inherited or received descriptors.
+- Connection addresses on every peer (`RemoteEndPoint`, `LocalEndPoint`), read once when it connects: IP endpoints over TCP and TLS; over Unix domain sockets, the bound addresses only (usually just the listener's path).
+- Draining listeners: `StopAcceptingAsync` closes the listening socket, so new connections are refused at once, while established connections and handshakes in progress carry on until `DisposeAsync`.
 - Events sent without waiting (`TrySendEvent`, `WaitForEventRoomAsync`).
 - Connections whose remote stops reading closed after `WriteStallTimeout`.
 - Pull-based streaming requests.
