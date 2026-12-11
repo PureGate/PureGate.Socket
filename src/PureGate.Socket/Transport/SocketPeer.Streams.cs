@@ -105,12 +105,8 @@ public sealed partial class SocketPeer
     SocketResponse observedResponse = null;
     Stream source = null;
     var started = false;
-    var active = new ActiveRequest();
+    var active = TakeActiveRequest(frame);
     var requestTimeout = active.Source;
-    if (frame.DeadlineMs > 0)
-      requestTimeout.CancelAfter(TimeSpan.FromMilliseconds(frame.DeadlineMs));
-
-    ActiveRequests[frame.MessageId] = active;
     try
     {
       try

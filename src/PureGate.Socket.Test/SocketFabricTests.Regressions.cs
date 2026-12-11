@@ -1887,6 +1887,69 @@ public sealed partial class SocketFabricTests
     return await connector.ConnectAsync(listener.EndPoint, new DelegateSocketPeerHandler());
   }
 
+  [Test]
+  [Category("Regression")]
+  public async Task Bug16_ACancelWhileARequestWaitsForAWorkerReachesItsHandler()
+  {
+    // The only worker is busy: a request and a stream wait in the queue, and their callers cancel them there.
+    // The Cancel frames came before a worker took them, found no active request and were lost, so the handlers
+    // later ran as if nothing had cancelled them.
+    var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var seen = new ConcurrentDictionary<string, bool>();
+    await using var listener = await StartListenerAsync(
+        new SocketFabricOptions { NodeId = "server", MaxConcurrentHandlers = 1 },
+        new DelegateSocketPeerHandler
+        {
+          OnRequest = async (_, request, token) =>
+          {
+            if (request.Operation == "hold")
+            {
+              holding.TrySetResult();
+              await hold.Task;
+            }
+            else
+              seen[request.Operation] = token.IsCancellationRequested;
+            return SocketResponse.Success();
+          },
+          OnStream = (_, _, token) =>
+          {
+            seen["stream"] = token.IsCancellationRequested;
+            return ValueTask.FromResult(SocketStreamResponse.Success(new MemoryStream([1])));
+          },
+        });
+    await using var client = await ConnectAsync(listener);
+    var held = client.RequestAsync("test", "hold", [], Timeout.InfiniteTimeSpan).AsTask();
+    await holding.Task;
+
+    using var cancel = new CancellationTokenSource();
+    var request = client.RequestAsync("test", "queued", [], Timeout.InfiniteTimeSpan, cancellationToken: cancel.Token).AsTask();
+    var stream = client.OpenStreamAsync("test", "stream", [], Timeout.InfiniteTimeSpan, cancel.Token).AsTask();
+    // The frames reach the server's queue; then their Cancel frames do.
+    await Task.Delay(200);
+    cancel.Cancel();
+    foreach (var task in new Task[] { request, stream })
+    {
+      try
+      {
+        await task;
+      }
+      catch (Exception)
+      {
+        // The caller stops waiting at once.
+      }
+    }
+    await Task.Delay(200);
+    hold.SetResult();
+    Assert.That((await held).Succeeded, Is.True);
+    var deadline = DateTime.UtcNow.AddSeconds(10);
+    while (seen.Count < 2 && DateTime.UtcNow < deadline)
+      await Task.Delay(10);
+    Assert.That(seen.GetValueOrDefault("queued"), Is.True, "The queued request's handler saw its cancellation.");
+    Assert.That(seen.GetValueOrDefault("stream"), Is.True, "The queued stream's handler saw its cancellation.");
+    Assert.That(client.State, Is.EqualTo(SocketPeerState.Connected));
+  }
+
   static async ValueTask<string> TryOpenStreamAsync(SocketPeer client)
   {
     try

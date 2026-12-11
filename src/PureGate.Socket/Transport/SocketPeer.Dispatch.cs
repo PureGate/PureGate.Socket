@@ -88,6 +88,11 @@ public sealed partial class SocketPeer
           return true;
         }
 
+        // A request is active from the moment it is read: a Cancel frame that comes while it waits for a
+        // handler worker reaches it, and so does its deadline.
+        if (frame.Kind != SocketMessageKind.Event)
+          ActiveRequests[frame.MessageId] = StartActiveRequest(frame);
+
         // Message credits guarantee the queue has room; a full queue means the peer overran its credit.
         if (!TryEnqueueHandlerFrame(frame))
           throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Peer sent more messages than its credit allows.");
@@ -204,6 +209,26 @@ public sealed partial class SocketPeer
 
     active.CancelledByRemote = true;
     active.Source.Cancel();
+  }
+
+  static ActiveRequest StartActiveRequest(SocketFrame frame)
+  {
+    var active = new ActiveRequest();
+    if (frame.DeadlineMs > 0)
+      active.Source.CancelAfter(TimeSpan.FromMilliseconds(frame.DeadlineMs));
+    return active;
+  }
+
+  // A handler worker takes the request the read loop made active. It is there unless the connection
+  // closed meanwhile, which cleared every request; one made now is never cancelled by the peer.
+  ActiveRequest TakeActiveRequest(SocketFrame frame) =>
+      ActiveRequests.TryGetValue(frame.MessageId, out var active) ? active : StartActiveRequest(frame);
+
+  // A request that never reached its handler, as when its payload could not be decompressed.
+  void DropActiveRequest(SocketFrame frame)
+  {
+    if (frame.Kind != SocketMessageKind.Event && ActiveRequests.TryRemove(frame.MessageId, out var active))
+      EndActiveRequest(active);
   }
 
   static void EndActiveRequest(ActiveRequest active)

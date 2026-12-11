@@ -191,7 +191,10 @@ public sealed partial class SocketPeer
     try
     {
       if (frame.IsCompressed && !TryDecompressHandlerFrame(frame))
+      {
+        DropActiveRequest(frame);
         return;
+      }
 
       switch (frame.Kind)
       {
