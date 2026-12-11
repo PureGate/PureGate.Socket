@@ -149,6 +149,14 @@ public sealed partial class SocketPeer
       throw new SocketProtocolException(SocketProtocolError.ConnectionClosed, "Connection is closed.");
   }
 
+  // A call's timeout: zero or negative is RequestTimeout, except Timeout.InfiniteTimeSpan, which is no
+  // deadline at all. RequestTimeout may be Timeout.InfiniteTimeSpan too.
+  TimeSpan EffectiveTimeout(TimeSpan timeout)
+  {
+    return timeout > TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan ? timeout : Options.RequestTimeout;
+  }
+
+  // Zero, which sends no deadline, for Timeout.InfiniteTimeSpan.
   static int ToDeadlineMilliseconds(TimeSpan timeout)
   {
     if (timeout <= TimeSpan.Zero)

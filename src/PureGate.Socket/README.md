@@ -22,7 +22,7 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 - Wire-level event batching.
 - Checked event batching with per-item results.
 - Heartbeat and idle timeout.
-- Request timeouts.
+- Request timeouts, or no deadline at all (`Timeout.InfiniteTimeSpan`).
 - Request cancellation frames.
 - Remote request deadline enforcement.
 - Maximum frame size enforcement.

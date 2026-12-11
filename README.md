@@ -309,6 +309,8 @@ Don't await `WaitForHandlersAsync` from one of the connection's own handlers: it
 
 Every call has a timeout (`RequestTimeout`, 10 seconds by default), and the deadline travels with the request: the remote handler's cancellation token fires when it passes. Cancelling a call cancels the remote handler too.
 
+A timeout of `Timeout.InfiniteTimeSpan` means no deadline, whether a call passes it or it is the `RequestTimeout` that typed calls and `SocketClient` use. No timer runs and no deadline is sent: the call ends when the remote answers, when its cancellation token is cancelled, or when the connection closes, and only the last two cancel the remote handler. Use it for work that can legitimately run for a long time and enforces its own limits; a dead connection is still closed after `IdleTimeout`. A zero or other negative timeout means `RequestTimeout`. The timeout of `OpenStreamAsync` covers opening the stream. Once it has started, the producer's `StreamIdleTimeout` (30 seconds by default) bounds each wait for its next chunk and for the consumer to read; past it, the stream fails with `timeout`. Set it to `Timeout.InfiniteTimeSpan` for producers that may work a long time between chunks, or consumers that may pause reading.
+
 `SocketClient` can retry. Mark a call idempotent and every attempt carries the same idempotency key, so the server runs it once and answers repeats from its cache:
 
 ```csharp
@@ -389,7 +391,7 @@ Every limit is an option on `SocketFabricOptions`.
 
 | Option | Default | What it bounds |
 |---|---|---|
-| `RequestTimeout` | 10 s | Each call, unless the call passes its own timeout |
+| `RequestTimeout` | 10 s | Each call, unless the call passes its own timeout; `Timeout.InfiniteTimeSpan` is no deadline |
 | `MaxFrameSizeBytes` | 1 MB | One frame; larger messages are split into chunks automatically |
 | `MaxDecompressedPayloadSizeBytes` | 128 MB | One message, after reassembly and decompression |
 | `MaxConnectionMemoryBytes` | 256 MB | Everything a connection holds for its remote |
@@ -398,6 +400,7 @@ Every limit is an option on `SocketFabricOptions`.
 | `HandlerLanes` | none | Operations with a handler pool of their own, each with its own limit (16 by default) |
 | `MaxQueuedHandlers` | 4,096 | Messages waiting for a handler, which is also how many the remote may send ahead |
 | `StreamWindowBytes` | 1 MB | Unread data per stream, growing up to `MaxStreamWindowBytes` (64 MB) |
+| `StreamIdleTimeout` | 30 s | Each wait of a started stream's producer, for its next chunk or for the consumer to read; `Timeout.InfiniteTimeSpan` is no limit |
 | `HeartbeatInterval` / `IdleTimeout` | 15 s / 45 s | Detection of dead connections |
 | `MaxPendingHandshakes` / `MaxConnections` | 256 / unlimited | What a listener admits |
 | `SocketBufferBytes` | 1 MB on Windows, system default elsewhere | Kernel buffers for TCP sockets created by the library |

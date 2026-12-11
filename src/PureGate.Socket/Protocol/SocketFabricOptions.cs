@@ -45,6 +45,9 @@ public sealed class SocketFabricOptions
   public int StreamChunkBytes { get; init; } = 64 * 1024;
   public int CompressionMinPayloadBytes { get; init; } = 16 * 1024;
   public SocketPayloadCompression PayloadCompression { get; init; } = SocketPayloadCompression.None;
+  // For every call that does not pass a timeout of its own. Timeout.InfiniteTimeSpan means no deadline: no
+  // timer runs and none is sent, so such a call waits for its response until its cancellation token is
+  // cancelled or the connection closes. Zero or another negative value is the default, 10 seconds.
   public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(10);
   public TimeSpan IdempotencyTtl { get; init; } = TimeSpan.FromMinutes(10);
   public TimeSpan ChunkTimeout { get; init; } = TimeSpan.FromSeconds(30);
@@ -75,7 +78,9 @@ public sealed class SocketFabricOptions
   public int MaxHeldUnixFileDescriptors { get; init; } = 128;
 
   // Longest gap allowed between two stream chunks once a stream has started. The open timeout only
-  // covers the time until the stream starts.
+  // covers the time until the stream starts. Enforced by the producer: it bounds both the wait for the
+  // next chunk from the handler's stream and the wait for the consumer to grant more window.
+  // Timeout.InfiniteTimeSpan means no limit; zero or another negative value is the default, 30 seconds.
   public TimeSpan StreamIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
   // After a request times out without anything arriving from the remote, how long a liveness ping may
@@ -143,7 +148,7 @@ public sealed class SocketFabricOptions
       StreamChunkBytes = Math.Clamp(StreamChunkBytes, 1, Math.Max(1, MaxFrameSizeBytes / 4)),
       CompressionMinPayloadBytes = Math.Clamp(CompressionMinPayloadBytes, 0, 128 * 1024 * 1024),
       PayloadCompression = Enum.IsDefined(PayloadCompression) ? PayloadCompression : SocketPayloadCompression.None,
-      RequestTimeout = RequestTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : RequestTimeout,
+      RequestTimeout = RequestTimeout <= TimeSpan.Zero && RequestTimeout != Timeout.InfiniteTimeSpan ? TimeSpan.FromSeconds(10) : RequestTimeout,
       IdempotencyTtl = IdempotencyTtl <= TimeSpan.Zero ? TimeSpan.FromMinutes(10) : IdempotencyTtl,
       ChunkTimeout = ChunkTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(30) : ChunkTimeout,
       HandshakeTimeout = HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(5) : HandshakeTimeout,
@@ -153,7 +158,7 @@ public sealed class SocketFabricOptions
       SocketBufferBytes = Math.Clamp(SocketBufferBytes, 0, 64 * 1024 * 1024),
       EnableUnixFileDescriptors = EnableUnixFileDescriptors,
       MaxHeldUnixFileDescriptors = Math.Clamp(MaxHeldUnixFileDescriptors, SocketWire.MaxDescriptorsPerFrame, 1 << 20),
-      StreamIdleTimeout = StreamIdleTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(30) : StreamIdleTimeout,
+      StreamIdleTimeout = StreamIdleTimeout <= TimeSpan.Zero && StreamIdleTimeout != Timeout.InfiniteTimeSpan ? TimeSpan.FromSeconds(30) : StreamIdleTimeout,
       LivenessProbeTimeout = LivenessProbeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(5) : LivenessProbeTimeout,
       IncludeExceptionDetails = IncludeExceptionDetails,
       CloseOnUnauthorizedEvent = CloseOnUnauthorizedEvent,

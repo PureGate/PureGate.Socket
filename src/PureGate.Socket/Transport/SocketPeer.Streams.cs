@@ -165,9 +165,13 @@ public sealed partial class SocketPeer
 
         // The caller's deadline covered opening the stream. From here on the stream may run as long as it
         // keeps making progress: the idle timer is re-armed after every chunk, and also bounds how long
-        // the producer waits for the consumer to grant more window.
+        // the producer waits for the consumer to grant more window. Without an idle timeout, only the
+        // deadline's timer is stopped.
         started = true;
-        requestTimeout.CancelAfter(Options.StreamIdleTimeout);
+        if (Options.StreamIdleTimeout != Timeout.InfiniteTimeSpan)
+          requestTimeout.CancelAfter(Options.StreamIdleTimeout);
+        else if (frame.DeadlineMs > 0)
+          requestTimeout.CancelAfter(Timeout.InfiniteTimeSpan);
         await WriteStreamItemsAsync(frame.MessageId, source ?? Stream.Null, window, requestTimeout);
         observedResponse = SocketResponse.Success();
       }
@@ -250,7 +254,8 @@ public sealed partial class SocketPeer
             Flags = window.IsExhausted ? SocketFrameFlags.WindowExhausted : 0
           }, buffer.AsMemory(offset, allowed), cancellationToken);
           offset += allowed;
-          idleTimeout.CancelAfter(Options.StreamIdleTimeout);
+          if (Options.StreamIdleTimeout != Timeout.InfiniteTimeSpan)
+            idleTimeout.CancelAfter(Options.StreamIdleTimeout);
         }
       }
 

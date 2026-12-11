@@ -31,7 +31,7 @@ Each bit marks a field as present, or carries a boolean. Fields appear in this o
 | 1 | WindowExhausted | On a stream item: the producer has no window left after this frame (see Flow control). |
 | 2 | Ok | Success. Meaningful on responses, stream starts and ends, and handshake frames. |
 | 3 | HasMethod | A `method` field follows. |
-| 4 | HasDeadline | A `deadline:varint` field follows, in milliseconds. |
+| 4 | HasDeadline | A `deadline:varint` field follows, in milliseconds. Without it, a Request or StreamRequest has no deadline. |
 | 5 | HasIdempotencyKey | An `idempotency-key:str` field follows. |
 | 6 | HasValue | A `value:zigzag` field follows. Its meaning depends on the kind. |
 | 7 | HasError | An `error` field follows. |

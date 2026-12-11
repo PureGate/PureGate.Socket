@@ -146,9 +146,11 @@ public sealed partial class SocketPeer
     var messageId = Interlocked.Increment(ref NextMessageId);
     var pending = RentPendingRequest(messageId, pooledResponse, acceptsFileDescriptors: frame.Value == SocketWire.DescriptorRequest);
     var sentTicks = Environment.TickCount64;
-    var effectiveTimeout = timeout <= TimeSpan.Zero ? Options.RequestTimeout : timeout;
+    var effectiveTimeout = EffectiveTimeout(timeout);
     var requestTimeout = RentRequestCancellation();
-    requestTimeout.CancelAfter(effectiveTimeout);
+    // No deadline: the request waits for its response until its cancellation token or the connection ends it.
+    if (effectiveTimeout != Timeout.InfiniteTimeSpan)
+      requestTimeout.CancelAfter(effectiveTimeout);
     CancellationTokenSource writeCancellation = null;
     CancellationTokenRegistration timeoutRegistration = default;
     CancellationTokenRegistration cancellationRegistration = default;
@@ -303,9 +305,10 @@ public sealed partial class SocketPeer
         () => SendCancelInBackground(messageId),
         MemoryBudget.Release);
     var pending = new PendingStream(stream);
-    var effectiveTimeout = timeout <= TimeSpan.Zero ? Options.RequestTimeout : timeout;
+    var effectiveTimeout = EffectiveTimeout(timeout);
     using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime.Token);
-    timeoutSource.CancelAfter(effectiveTimeout);
+    if (effectiveTimeout != Timeout.InfiniteTimeSpan)
+      timeoutSource.CancelAfter(effectiveTimeout);
     var registered = false;
 
     try
@@ -351,6 +354,15 @@ public sealed partial class SocketPeer
       stream.Complete();
       SendCancelInBackground(messageId);
       throw new SocketProtocolException(SocketProtocolError.Cancelled, "Stream request was cancelled.");
+    }
+    catch (OperationCanceledException) when (Lifetime.IsCancellationRequested)
+    {
+      if (registered && PendingStreams.TryRemove(messageId, out _))
+        pending.ReleaseInFlight(this);
+      if (!registered)
+        pending.ReleaseInFlight(this);
+      stream.Complete();
+      throw new SocketProtocolException(SocketProtocolError.ConnectionClosed, "Connection closed.");
     }
     catch (OperationCanceledException)
     {
