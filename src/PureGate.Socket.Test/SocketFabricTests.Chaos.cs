@@ -105,11 +105,12 @@ public sealed partial class SocketFabricTests
   [Category("Chaos")]
   public async Task Chaos_StreamDisposedBeforeSingleSegmentWriteFailsCleanly()
   {
-    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    var listener = new TcpListener(IPAddress.Loopback, 0);
     listener.Start();
     using var remote = new TcpClient(AddressFamily.InterNetwork);
     await remote.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
     using var socket = await listener.AcceptSocketAsync();
+    listener.Stop();
     using var incoming = new NetworkStream(socket, ownsSocket: false);
     using var outgoing = new NetworkStream(socket, ownsSocket: false);
     // Keep the read loop alive while the write starts on an already-disposed stream.
