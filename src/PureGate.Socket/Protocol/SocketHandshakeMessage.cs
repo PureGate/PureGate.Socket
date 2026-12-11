@@ -15,3 +15,10 @@ public sealed record SocketHandshakeProof(
     int Version,
     string NodeId,
     string Signature);
+
+// The server's last message, carried on ready once it has accepted the client's proof: its own proof, for
+// authenticators where the client authenticates the server last (SCRAM's server signature).
+public sealed record SocketHandshakeCompletion(
+    int Version,
+    string NodeId,
+    string Signature);

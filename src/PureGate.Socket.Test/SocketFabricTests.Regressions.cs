@@ -1913,7 +1913,8 @@ public sealed partial class SocketFabricTests
 
   // The server half of a no-auth handshake, for tests that need a remote that misbehaves afterwards.
   // Returns the reader so the caller keeps reading with it: a new reader would lose buffered bytes.
-  static async ValueTask<SocketFrameReader> RunRawNoAuthServerHandshakeAsync(Stream stream)
+  // readyPayload, when given, is sent as the payload of ready (where a completion goes).
+  static async ValueTask<SocketFrameReader> RunRawNoAuthServerHandshakeAsync(Stream stream, byte[] readyPayload = null)
   {
     var reader = new SocketFrameReader(stream, 1024 * 1024);
     var writer = new SocketFrameWriter(stream, 1024 * 1024);
@@ -1939,7 +1940,8 @@ public sealed partial class SocketFabricTests
       Service = "socket",
       Operation = "ready",
       Ok = true,
-      Value = 4096
+      Value = 4096,
+      Payload = readyPayload
     }, CancellationToken.None);
     return reader;
   }

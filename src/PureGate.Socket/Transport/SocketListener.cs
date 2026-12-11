@@ -509,13 +509,21 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
       if (credentials is not null)
         await unixPeerAuthentication.VerifyAsync(credentials, auth.RemoteNodeId, cancellationToken);
 
+      // Made only now that the client is accepted: it may carry what an unauthenticated client must not see.
+      var completion = await Options.Authenticator.CreateCompletionAsync(
+          Options.NodeId,
+          remoteHello,
+          challenge,
+          proof,
+          cancellationToken);
       await writer.WriteAsync(new SocketFrame
       {
         Kind = SocketMessageKind.Event,
         Service = "socket",
         Operation = "ready",
         Ok = true,
-        Value = Options.MaxQueuedHandlers
+        Value = Options.MaxQueuedHandlers,
+        Payload = completion is null ? null : SocketHandshakeJson.Codec.Serialize(completion)
       }, cancellationToken);
       descriptors?.FinishHandshake(descriptorsAgreed);
       return (auth.RemoteNodeId, remoteWindow);

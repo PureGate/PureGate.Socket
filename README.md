@@ -343,6 +343,8 @@ var options = new SocketFabricOptions
 
 `new HmacSocketAuthenticator("shared-secret")` uses one secret for the whole cluster. Before a peer authenticates, handshake frames are limited to 16 KB, and a listener caps concurrent handshakes (`MaxPendingHandshakes`) and connections (`MaxConnections`).
 
+A custom `ISocketAuthenticator` can also have the client authenticate the server last, as SCRAM does with its server signature. On the server, `CreateCompletionAsync` returns a completion, which is sent with the handshake's last frame only after the client's proof was accepted. On the client, `AuthenticateCompletionAsync` checks it before the connection counts as established; a refusal fails the connect with `unauthorized`. A server that sends none, including one built before completions existed, passes null. Both methods have defaults (no completion; accept), so existing authenticators work as before.
+
 ### Metrics
 
 Everything is published under the meter `PureGate.Socket`:

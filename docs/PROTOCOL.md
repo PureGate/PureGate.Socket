@@ -100,9 +100,11 @@ All handshake frames are Events with service `socket`, sent with literal names. 
 1. Client → server: `hello`, payload `{ version, nodeId, nonce }`; value = `0x50474431` to offer Unix file descriptors.
 2. Server → client: `challenge`, Ok set, payload `{ version, nodeId, nonce, signature }`; value = `0x50474431` to accept the offer.
 3. Client → server: `proof`, value = the client's message window, payload `{ version, nodeId, signature }`.
-4. Server → client: `ready`, Ok set, value = the server's message window.
+4. Server → client: `ready`, Ok set, value = the server's message window, payload = the completion `{ version, nodeId, signature }` when the server's authenticator made one, otherwise empty.
 
 A failure at any step is answered with `ready` without Ok and with an error, then the connection closes. The version in `hello` and `challenge` must match the receiver's. Until `ready`, frames are limited to `MaxHandshakeFrameBytes` (16 KB by default) in both directions; after it, to `MaxFrameSizeBytes`.
+
+The completion lets the client authenticate the server last, as SCRAM does with its server signature. The server makes it only after it has accepted the proof, so a client that has not authenticated never receives one. The client's authenticator checks it, or its absence, before the connection counts as established; when it refuses, the client closes the connection (the server, which has already accepted the client, sees it close). A `ready` payload that is not a completion object is a protocol error. Completions came later within version 1 and need no new version: older clients ignore the payload of `ready`, and older servers send none, which the client's authenticator sees as no completion.
 
 The signatures are produced by the configured authenticator. `HmacSocketAuthenticator` signs, with HMAC-SHA256 and the secret the two nodes share, the concatenation of these fields, each as a 4-byte big-endian length followed by its UTF-8 bytes: `PureGate.Socket.v1`, `challenge` or `proof`, the version in decimal, the signer's node id, the other node's node id, the client nonce, the server nonce. Signatures are base64.
 

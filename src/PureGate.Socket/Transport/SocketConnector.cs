@@ -1,6 +1,7 @@
 using PureGate.Socket.Observability;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using PureGate.Socket.Framing;
 using PureGate.Socket.Handling;
 using PureGate.Socket.Linux;
@@ -332,7 +333,34 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
       throw new SocketProtocolException(ready.ErrorCode ?? SocketProtocolError.Unauthorized, ready.ErrorMessage ?? "Handshake rejected.");
 
     var window = SocketPeer.ReadHandshakeWindow(ready);
+    var completionAuth = await Options.Authenticator.AuthenticateCompletionAsync(
+        hello,
+        challenge,
+        proof,
+        ReadHandshakeCompletion(ready),
+        cancellationToken);
+    if (!completionAuth.Succeeded)
+      throw new SocketProtocolException(SocketProtocolError.Unauthorized, completionAuth.Error);
+
     descriptors?.FinishHandshake(challengeFrame.Value == SocketWire.DescriptorOffer);
     return (challengeAuth.RemoteNodeId, window);
+  }
+
+  // The server's completion that ready carries, or null when it carries none.
+  static SocketHandshakeCompletion ReadHandshakeCompletion(SocketFrame ready)
+  {
+    if (ready.PayloadLength == 0)
+      return null;
+    try
+    {
+      var completion = SocketHandshakeJson.Codec.Deserialize<SocketHandshakeCompletion>(ready.PayloadMemory);
+      if (completion is not null)
+        return completion;
+    }
+    catch (JsonException)
+    {
+    }
+
+    throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Invalid handshake completion.");
   }
 }

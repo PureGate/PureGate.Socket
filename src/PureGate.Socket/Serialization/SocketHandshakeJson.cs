@@ -10,6 +10,7 @@ namespace PureGate.Socket.Serialization;
 [JsonSerializable(typeof(SocketHandshakeHello))]
 [JsonSerializable(typeof(SocketHandshakeChallenge))]
 [JsonSerializable(typeof(SocketHandshakeProof))]
+[JsonSerializable(typeof(SocketHandshakeCompletion))]
 partial class SocketHandshakeJson : JsonSerializerContext
 {
   // Created on first use: initializers in the generated half of this class may run after ours.
