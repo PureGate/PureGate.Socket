@@ -13,6 +13,7 @@ public sealed partial class SocketPeer
   {
     ManualResetValueTaskSourceCore<SocketRequestResult> Source;
     long ArmedMessageId;
+    bool Direct;
 
     // The requester deserializes the response and keeps no bytes, so its payload may be pooled. Set
     // before the request is registered, so the read loop sees the value for this request.
@@ -28,8 +29,9 @@ public sealed partial class SocketPeer
 
     public ValueTask<SocketRequestResult> Task => new(this, Source.Version);
 
-    public void Arm(long messageId)
+    public void Arm(long messageId, bool direct)
     {
+      Direct = direct;
       Source.Reset();
       Volatile.Write(ref ArmedMessageId, messageId);
     }
@@ -37,9 +39,20 @@ public sealed partial class SocketPeer
     // Called before the instance goes back to the pool. A request that never got a result (its write threw,
     // for example) is still armed; disarming it makes any completer still holding its ID fail the swap, so
     // it cannot complete the instance's next request or complete it twice.
-    public void Disarm()
+    public bool TryDisarm() => Interlocked.Exchange(ref ArmedMessageId, 0) != 0;
+
+    // Only the synchronous requester waits here. Checking and sleeping under the same lock as
+    // publication handles an early reply, including cancellation during the write. A pending
+    // request has exactly one consumer. The read loop signals it without running application code.
+    public SocketRequestResult WaitForReply()
     {
-      Interlocked.Exchange(ref ArmedMessageId, 0);
+      lock (this)
+      {
+        var version = Source.Version;
+        while (Source.GetStatus(version) == ValueTaskSourceStatus.Pending)
+          Monitor.Wait(this);
+        return Source.GetResult(version);
+      }
     }
 
     public bool TrySetResult(long messageId, SocketRequestResult result)
@@ -47,7 +60,16 @@ public sealed partial class SocketPeer
       if (messageId == 0 || Interlocked.CompareExchange(ref ArmedMessageId, 0, messageId) != messageId)
         return false;
 
-      Source.SetResult(result);
+      if (Direct)
+      {
+        lock (this)
+        {
+          Source.SetResult(result);
+          Monitor.Pulse(this);
+        }
+      }
+      else
+        Source.SetResult(result);
       return true;
     }
 
@@ -136,23 +158,22 @@ public sealed partial class SocketPeer
     }
   }
 
-  PendingRequest RentPendingRequest(long messageId, bool pooledResponse, bool acceptsFileDescriptors)
+  PendingRequest RentPendingRequest(long messageId, bool pooledResponse, bool acceptsFileDescriptors, bool direct)
   {
     if (!PendingRequestPool.TryDequeue(out var pending))
       pending = new PendingRequest();
     pending.PooledResponse = pooledResponse;
     pending.AcceptsFileDescriptors = acceptsFileDescriptors;
-    pending.Arm(messageId);
+    pending.Arm(messageId, direct);
     return pending;
   }
 
-  void ReturnPendingRequest(PendingRequest pending)
+  void ReturnPendingRequest(PendingRequest pending, bool consumed)
   {
-    if (pending is null)
-      return;
-
-    pending.Disarm();
-    PendingRequestPool.Enqueue(pending);
+    // A failed send or an interrupted wait can exit while a completer has claimed the ID but
+    // has yet to publish its result. Do not let that completer write into the next rental.
+    if (consumed || pending.TryDisarm())
+      PendingRequestPool.Enqueue(pending);
   }
 
   CancellationTokenSource RentRequestCancellation()

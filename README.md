@@ -117,6 +117,18 @@ Messages are JSON by default. Use `RawSocketMessageCodec` to send bytes as they 
 
 ## Guide
 
+### Synchronous requests
+
+If you have a `SocketPeer` and a dedicated calling thread, `Request` waits for the reply on that thread.
+
+```csharp
+var reply = peer.Request<Greeting, Reply>("greeter", "hello", new Greeting("Ada"));
+```
+
+Use `peer.Request<TRequest>` for a `SocketRequestResult` or pass a byte array and a timeout for a raw request.
+The synchronous calls use the same deadlines, cancellation, flow control and metrics as `RequestAsync`.
+Other requests can still share the connection. In asynchronous code, await `RequestAsync` to keep the calling thread available.
+
 ### Unix domain sockets
 
 Use a `UnixDomainSocketEndPoint` from `System.Net.Sockets` on both sides. Use an absolute path in a directory

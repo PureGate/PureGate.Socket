@@ -8,6 +8,44 @@ namespace PureGate.Socket.Transport;
 
 public sealed partial class SocketPeer
 {
+  /// <summary>Sends a typed request and waits for its response on the calling thread.</summary>
+  public SocketRequestResult Request<TRequest>(
+      string service,
+      string operation,
+      TRequest payload,
+      CancellationToken cancellationToken = default)
+  {
+    return WaitForRequest(SendTypedRequestAsync(service, operation, payload, pooledResponse: false, cancellationToken, synchronous: true));
+  }
+
+  /// <summary>Sends a typed request, waits for its response and decodes it on the calling thread.</summary>
+  public TResponse Request<TRequest, TResponse>(
+      string service,
+      string operation,
+      TRequest payload,
+      CancellationToken cancellationToken = default)
+  {
+    var result = WaitForRequest(SendTypedRequestAsync(service, operation, payload, pooledResponse: true, cancellationToken, synchronous: true));
+    return ReadTypedResult<TResponse>(result, Options.Codec);
+  }
+
+  /// <summary>Sends raw bytes and waits for the response with the given timeout and optional idempotency key.</summary>
+  public SocketRequestResult Request(
+      string service,
+      string operation,
+      byte[] payload,
+      TimeSpan timeout,
+      string idempotencyKey = null,
+      CancellationToken cancellationToken = default)
+  {
+    return WaitForRequest(RequestPayloadAsync(service, operation, SocketPayload.Wrap(payload ?? []), timeout,
+        idempotencyKey, cancellationToken, synchronous: true));
+  }
+
+  // A ValueTask backed by a pooled source cannot be synchronously consumed until it completes.
+  static SocketRequestResult WaitForRequest(ValueTask<SocketRequestResult> request) =>
+      request.IsCompleted ? request.GetAwaiter().GetResult() : request.AsTask().GetAwaiter().GetResult();
+
   // The payload is serialized straight into a pooled buffer, returned once the request has been sent.
   [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
   public ValueTask<SocketRequestResult> RequestAsync<TRequest>(
@@ -38,12 +76,14 @@ public sealed partial class SocketPeer
       string operation,
       TRequest payload,
       bool pooledResponse,
-      CancellationToken cancellationToken)
+      CancellationToken cancellationToken,
+      bool synchronous = false)
   {
     var serialized = SocketPayloadWriter.Serialize(Options.Codec, payload);
     try
     {
-      return await RequestPayloadAsync(service, operation, serialized, Options.RequestTimeout, idempotencyKey: null, cancellationToken, pooledResponse);
+      return await RequestPayloadAsync(service, operation, serialized, Options.RequestTimeout, idempotencyKey: null,
+          cancellationToken, pooledResponse, synchronous).ConfigureAwait(false);
     }
     finally
     {
@@ -87,7 +127,8 @@ public sealed partial class SocketPeer
       TimeSpan timeout,
       string idempotencyKey,
       CancellationToken cancellationToken,
-      bool pooledResponse = false)
+      bool pooledResponse = false,
+      bool synchronous = false)
   {
     var frame = new SocketFrame
     {
@@ -97,30 +138,39 @@ public sealed partial class SocketPeer
       IdempotencyKey = idempotencyKey ?? string.Empty
     };
     frame.SetPayload(payload);
-    return RequestFrameAsync(frame, timeout, cancellationToken, pooledResponse);
+
+    // A synchronous caller may own a UI context or single-thread scheduler. A suspended write must
+    // be able to resume without posting back to that blocked thread.
+    if (synchronous && (SynchronizationContext.Current != null || TaskScheduler.Current != TaskScheduler.Default))
+      return RequestOnPoolAsync(frame, timeout, cancellationToken, pooledResponse);
+
+    // Keep Task's cooperative blocking on pool threads. Only a dedicated caller waits on the reply itself.
+    return RequestFrameAsync(frame, timeout, cancellationToken, pooledResponse,
+        synchronous && !Thread.CurrentThread.IsThreadPoolThread);
   }
+
+  ValueTask<SocketRequestResult> RequestOnPoolAsync(SocketFrame frame, TimeSpan timeout, CancellationToken token, bool pooledResponse) =>
+      new(Task.Run(() => RequestFrameAsync(frame, timeout, token, pooledResponse).AsTask()));
 
   // Measures the request only when a metrics listener is attached; otherwise this adds nothing.
   ValueTask<SocketRequestResult> RequestFrameAsync(
       SocketFrame frame,
       TimeSpan timeout,
       CancellationToken cancellationToken,
-      bool pooledResponse)
+      bool pooledResponse,
+      bool direct = false)
   {
     var started = SocketMetrics.ClientRequestStarted();
-    return started == 0
-        ? RequestFrameCoreAsync(frame, timeout, cancellationToken, pooledResponse)
-        : MeasuredRequestFrameAsync(frame, timeout, cancellationToken, pooledResponse, started);
+    var request = RequestFrameCoreAsync(frame, timeout, cancellationToken, pooledResponse, direct);
+    return started == 0 ? request : MeasuredRequestFrameAsync(frame, request, started);
   }
 
-  async ValueTask<SocketRequestResult> MeasuredRequestFrameAsync(
+  static async ValueTask<SocketRequestResult> MeasuredRequestFrameAsync(
       SocketFrame frame,
-      TimeSpan timeout,
-      CancellationToken cancellationToken,
-      bool pooledResponse,
+      ValueTask<SocketRequestResult> request,
       long started)
   {
-    var result = await RequestFrameCoreAsync(frame, timeout, cancellationToken, pooledResponse);
+    var result = await request;
     SocketMetrics.ClientRequestCompleted(frame.Service, frame.Operation, started, result.Succeeded ? null : result.ErrorCode);
     return result;
   }
@@ -130,7 +180,8 @@ public sealed partial class SocketPeer
       SocketFrame frame,
       TimeSpan timeout,
       CancellationToken cancellationToken,
-      bool pooledResponse)
+      bool pooledResponse,
+      bool direct)
   {
     ThrowIfClosed();
     if (!TryAcquireInFlight())
@@ -144,7 +195,8 @@ public sealed partial class SocketPeer
     }
 
     var messageId = Interlocked.Increment(ref NextMessageId);
-    var pending = RentPendingRequest(messageId, pooledResponse, acceptsFileDescriptors: frame.Value == SocketWire.DescriptorRequest);
+    var pending = RentPendingRequest(messageId, pooledResponse, frame.Value == SocketWire.DescriptorRequest, direct);
+    var consumed = false;
     var sentTicks = Environment.TickCount64;
     var effectiveTimeout = EffectiveTimeout(timeout);
     var requestTimeout = RentRequestCancellation();
@@ -177,10 +229,17 @@ public sealed partial class SocketPeer
       frame.DeadlineMs = ToDeadlineMilliseconds(effectiveTimeout);
 
       // Waits while the remote's handler queue is full; the request's own timeout still applies.
-      await AcquireMessageCreditAsync(frame, writeToken);
+      // After a suspension the continuation could run on an I/O thread. Never block it on a reply.
+      var credit = AcquireMessageCreditAsync(frame, writeToken);
+      if (direct && !credit.IsCompletedSuccessfully)
+        direct = false;
+      await credit;
       try
       {
-        await WriteFrameAsync(frame, writeToken);
+        var write = WriteFrameAsync(frame, writeToken);
+        if (direct && !write.IsCompletedSuccessfully)
+          direct = false;
+        await write;
       }
       catch
       {
@@ -188,7 +247,8 @@ public sealed partial class SocketPeer
         throw;
       }
 
-      var result = await pending.Task;
+      var result = direct ? pending.WaitForReply() : await pending.Task;
+      consumed = true;
       if (result.PayloadCompressed)
         result = DecompressResult(result);
       if (result.ErrorCode is SocketProtocolError.Timeout or SocketProtocolError.Cancelled)
@@ -254,7 +314,7 @@ public sealed partial class SocketPeer
       ReturnRequestCancellation(requestTimeout);
       PendingRequests.TryRemove(messageId, out _);
       ReleaseInFlight();
-      ReturnPendingRequest(pending);
+      ReturnPendingRequest(pending, consumed);
     }
   }
 

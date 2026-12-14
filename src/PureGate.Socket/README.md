@@ -58,6 +58,14 @@ See [CLUSTER_GUIDE.md](CLUSTER_GUIDE.md) for the socket-side contract future Pur
 - Live peer registry for multi-peer services, including multiple sessions per node.
 - Peer selection policies: first, round-robin, random.
 
+## Synchronous requests
+
+`SocketPeer.Request` offers the same three request shapes as `RequestAsync`. When a dedicated caller can send
+immediately, the read loop signals that caller as soon as the response arrives. The caller handles decompression
+and decoding. The read loop remains free to handle other replies and cancellation. A call from a pool thread,
+a custom synchronization context or scheduler, or a call that has to wait for credit or a write uses the
+asynchronous path with a blocking wait. Use `RequestAsync` when the caller can await the result.
+
 ## Flow control
 
 Each side controls how much the other may send it:
