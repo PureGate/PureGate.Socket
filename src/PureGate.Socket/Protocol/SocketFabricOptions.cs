@@ -25,6 +25,14 @@ public sealed class SocketFabricOptions
   // SocketMemoryBudget). Past it, requests and stream requests are refused with overloaded, a stream
   // whose data does not fit fails with overloaded, and an event closes the connection.
   public long MaxConnectionMemoryBytes { get; init; } = 256L * 1024 * 1024;
+
+  /// <summary>
+  /// Optimize bursts of short requests over plain loopback TCP. A dedicated synchronous caller can
+  /// read its own replies. A listener can temporarily serve requests on a bounded set of dedicated
+  /// threads. Both may poll briefly before sleeping when few connections are active. Off by default.
+  /// </summary>
+  public bool OptimizeLocalRequests { get; init; }
+
   public int MaxInFlightRequests { get; init; } = 1024;
   // Handlers running at once on one connection. High enough that handlers waiting on I/O (a database, another
   // service) do not cap a connection's throughput; CPU-bound handlers are still limited by the thread pool.
@@ -137,6 +145,7 @@ public sealed class SocketFabricOptions
       MaxChunkPayloadBytes = Math.Clamp(MaxChunkPayloadBytes, 1, Math.Max(1, MaxFrameSizeBytes / 4)),
       MaxChunkedMessages = Math.Clamp(MaxChunkedMessages, 1, 100_000),
       MaxConnectionMemoryBytes = Math.Clamp(MaxConnectionMemoryBytes, 64 * 1024, 64L * 1024 * 1024 * 1024),
+      OptimizeLocalRequests = OptimizeLocalRequests,
       MaxInFlightRequests = Math.Clamp(MaxInFlightRequests, 1, 100_000),
       MaxConcurrentHandlers = Math.Clamp(MaxConcurrentHandlers, 1, 1024),
       HandlerLanes = laneMap?.Lanes ?? [],

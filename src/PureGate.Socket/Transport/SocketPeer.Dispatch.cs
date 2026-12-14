@@ -11,42 +11,18 @@ public sealed partial class SocketPeer
     Exception closeException = null;
     try
     {
-      while (!Lifetime.IsCancellationRequested)
+      ValueTask<SocketFrame>? pending = null;
+      while (!Lifetime.IsCancellationRequested || pending.HasValue)
       {
-        var frame = await Reader.ReadAsync(Lifetime.Token);
+        var frame = await (pending ?? Reader.ReadAsync(Lifetime.Token));
+        pending = null;
         if (frame is null)
           break;
 
-        Volatile.Write(ref LastReceivedTicks, Environment.TickCount64);
-        ObserveFrameReceived(frame);
-        PruneExpiredChunks();
-        if (frame.Kind == SocketMessageKind.Chunk)
-        {
-          // A chunk's payload is a pooled buffer; reassembly keeps it, and any it did not keep goes back here.
-          var chunk = frame;
-          try
-          {
-            frame = ReassembleChunk(chunk);
-          }
-          finally
-          {
-            chunk.ReleasePayload();
-          }
-
-          if (frame is null)
-            continue;
-        }
-
-        var releasePayload = true;
-        try
-        {
-          releasePayload = Dispatch(frame);
-        }
-        finally
-        {
-          if (releasePayload)
-            ReleaseFrame(frame);
-        }
+        var startBurst = LocalSocket != null && CanStartBurst(frame);
+        ProcessFrame(frame);
+        if (startBurst && !Lifetime.IsCancellationRequested && !Reader.Buffered)
+          pending = await RunBurstAsync(frame.MessageId);
       }
     }
     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -59,11 +35,44 @@ public sealed partial class SocketPeer
     }
   }
 
-  // Runs on the read loop and never waits: frames that need work go to handlers, frames that need a reply
-  // are answered in the background, and everything else is applied in place. What a peer may send is
-  // bounded by the credit it was granted, so the read loop can always keep draining the socket. That is
-  // what keeps two peers that flood each other from deadlocking.
-  bool Dispatch(SocketFrame frame)
+  void ProcessFrame(SocketFrame frame, ReadBurst burst = null)
+  {
+    Volatile.Write(ref LastReceivedTicks, Environment.TickCount64);
+    ObserveFrameReceived(frame);
+    PruneExpiredChunks();
+    if (frame.Kind == SocketMessageKind.Chunk)
+    {
+      // A chunk's payload is a pooled buffer; reassembly keeps it, and any it did not keep goes back here.
+      var chunk = frame;
+      try
+      {
+        frame = ReassembleChunk(chunk);
+      }
+      finally
+      {
+        chunk.ReleasePayload();
+      }
+
+      if (frame is null)
+        return;
+    }
+
+    var releasePayload = true;
+    try
+    {
+      releasePayload = Dispatch(frame, burst);
+    }
+    finally
+    {
+      if (releasePayload)
+        ReleaseFrame(frame);
+    }
+  }
+
+  // The async read loop never waits for handlers. A dedicated loopback reader can run a worker
+  // itself, but gives up the reader while doing so (ReadBurst.StartHandler). Both paths use the
+  // same queue and credit checks so two peers flooding each other can keep draining their sockets.
+  bool Dispatch(SocketFrame frame, ReadBurst burst)
   {
     // The reader let only descriptor requests and their successful replies carry descriptors.
     if (frame is DescriptorFrame descriptorFrame)
@@ -94,7 +103,7 @@ public sealed partial class SocketPeer
           ActiveRequests[frame.MessageId] = StartActiveRequest(frame);
 
         // Message credits guarantee the queue has room; a full queue means the peer overran its credit.
-        if (!TryEnqueueHandlerFrame(frame))
+        if (!TryEnqueueHandlerFrame(frame, burst))
           throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Peer sent more messages than its credit allows.");
         return false;
       case SocketMessageKind.Response:

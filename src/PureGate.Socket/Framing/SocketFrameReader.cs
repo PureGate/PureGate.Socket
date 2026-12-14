@@ -30,6 +30,10 @@ sealed class SocketFrameReader(
   // by metrics.
   internal long BytesRead;
 
+  // A read can bring part or all of the following frame. Never wait for new socket data
+  // before giving the pipe a chance to deliver those bytes.
+  internal bool Buffered { get; private set; }
+
   // Asked before a response payload is read: true when it should go into a pooled buffer because the
   // requester only deserializes it and never keeps the bytes. Set by the connection.
   internal Func<SocketFrame, bool> PoolPayload { get; set; }
@@ -50,6 +54,7 @@ sealed class SocketFrameReader(
       var buffer = result.Buffer;
       if (TryReadFrame(buffer, out var frame, out var consumed, out var required))
       {
+        Buffered = !buffer.Slice(consumed).IsEmpty;
         Reader.AdvanceTo(consumed);
         return frame;
       }

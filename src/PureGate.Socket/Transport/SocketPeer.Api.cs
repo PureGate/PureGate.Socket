@@ -247,6 +247,13 @@ public sealed partial class SocketPeer
         throw;
       }
 
+      if (!Accepting && Volatile.Read(ref CurrentBurst) is { } burst)
+      {
+        if (direct && Volatile.Read(ref InFlightCount) == 1)
+          burst.ReadReply(pending);
+        else
+          burst.Yield();
+      }
       var result = direct ? pending.WaitForReply() : await pending.Task;
       consumed = true;
       if (result.PayloadCompressed)
@@ -358,6 +365,8 @@ public sealed partial class SocketPeer
       throw new SocketProtocolException(SocketProtocolError.Overloaded, "Too many in-flight requests.");
 
     var messageId = Interlocked.Increment(ref NextMessageId);
+    if (!Accepting)
+      Volatile.Read(ref CurrentBurst)?.Yield();
     var stream = new SocketPullStream(
         Options.StreamWindowBytes,
         Options.MaxStreamWindowBytes,

@@ -33,6 +33,7 @@ public sealed partial class SocketPeer
 
     State = SocketPeerState.Closed;
     Lifetime.Cancel();
+    Volatile.Read(ref CurrentBurst)?.Yield();
     CloseWrites();
     MessageCredits.Fail(Lifetime.Token);
     DrainHandlerQueue();

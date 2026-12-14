@@ -129,6 +129,14 @@ Use `peer.Request<TRequest>` for a `SocketRequestResult` or pass a byte array an
 The synchronous calls use the same deadlines, cancellation, flow control and metrics as `RequestAsync`.
 Other requests can still share the connection. In asynchronous code, await `RequestAsync` to keep the calling thread available.
 
+For short, consecutive calls over plain loopback TCP, set `SocketFabricOptions.OptimizeLocalRequests` on
+the connector, the listener, or both. The default is off. A dedicated calling thread can read its own replies,
+and a busy listener can temporarily serve a connection on a dedicated thread. The process caps these threads
+at twice the processor count, with a minimum of 4 and a maximum of 64. With few active connections, each side
+can poll for up to 40 µs before sleeping. This trades CPU time for lower latency. Polling stops after repeated
+misses or as concurrency grows. Idle connections return to asynchronous reads. TLS, custom stream filters,
+custom observers and Unix sockets keep the normal asynchronous reader.
+
 ### Unix domain sockets
 
 Use a `UnixDomainSocketEndPoint` from `System.Net.Sockets` on both sides. Use an absolute path in a directory

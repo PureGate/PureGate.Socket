@@ -358,7 +358,7 @@ public sealed class SocketListener(SocketFabricOptions options, UnixPeerAuthenti
         var reader = SocketPeer.CreateReader(stream, Options);
         var (remoteNodeId, remoteWindow) = await RunServerHandshakeAsync(stream, reader, credentials, timeout.Token);
         IDisposable connection = credentials is null ? client : new AuthenticatedUnixConnection(client, credentials);
-        peer = new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler);
+        peer = new SocketPeer(connection, stream, reader, Options.NodeId, remoteNodeId, remoteWindow, Options, handler, accepted: true);
       }
       catch (OperationCanceledException) when (Lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
       {

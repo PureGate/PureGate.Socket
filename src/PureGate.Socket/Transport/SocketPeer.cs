@@ -55,7 +55,8 @@ public sealed partial class SocketPeer : IAsyncDisposable
       string remoteNodeId,
       int remoteMessageWindow,
       SocketFabricOptions options,
-      ISocketPeerHandler handler)
+      ISocketPeerHandler handler,
+      bool accepted = false)
   {
     Connection = connection;
     (LocalEndPoint, RemoteEndPoint) = ReadEndPoints(connection);
@@ -77,6 +78,13 @@ public sealed partial class SocketPeer : IAsyncDisposable
     Reader = reader ?? throw new ArgumentNullException(nameof(reader));
     Reader.MaxFrameSizeBytes = Options.MaxFrameSizeBytes;
     Reader.PoolPayload = PoolResponsePayload;
+    if (Options.OptimizeLocalRequests && Options.StreamFilter == NoSocketStreamFilter.Shared &&
+        Options.Observer == NoSocketObserver.Shared && stream is NetworkStream network &&
+        RemoteEndPoint is System.Net.IPEndPoint remote && System.Net.IPAddress.IsLoopback(remote.Address))
+    {
+      LocalSocket = network.Socket;
+      Accepting = accepted;
+    }
     Writer = new SocketFrameWriter(
         stream,
         Options.MaxFrameSizeBytes,

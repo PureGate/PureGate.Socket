@@ -5,7 +5,8 @@ using PureGate.Socket.Protocol;
 
 namespace PureGate.Socket.Transport;
 
-// Runs request, stream and event handlers off the read loop.
+// Runs request, stream and event handlers off the async read loop. A dedicated loopback
+// reader can lend its thread to a worker while the async loop remains available for other frames.
 //
 // At most MaxConcurrentHandlers workers run at once, and at most MaxQueuedHandlers frames wait for one.
 // Workers are started on demand and each drains the queue before it exits, so one incoming frame wakes
@@ -29,7 +30,7 @@ public sealed partial class SocketPeer
   readonly Lock LaneSync = new();
   readonly Dictionary<(string Service, string Operation), EventLane> EventLanes = new();
 
-  bool TryEnqueueHandlerFrame(SocketFrame frame)
+  bool TryEnqueueHandlerFrame(SocketFrame frame, ReadBurst burst)
   {
     if (Interlocked.Increment(ref QueuedHandlerFrames) > Options.MaxQueuedHandlers)
     {
@@ -47,14 +48,14 @@ public sealed partial class SocketPeer
       return true;
     }
 
-    PushHandlerFrame(frame);
+    PushHandlerFrame(frame, burst);
     return true;
   }
 
-  void PushHandlerFrame(SocketFrame frame)
+  void PushHandlerFrame(SocketFrame frame, ReadBurst burst = null)
   {
     HandlerQueue.Enqueue(frame);
-    TryStartHandlerWorker();
+    TryStartHandlerWorker(burst);
   }
 
   (string Service, string Operation) LaneKey(SocketFrame frame)
@@ -130,7 +131,7 @@ public sealed partial class SocketPeer
     public Queue<SocketFrame> Waiting { get; } = new();
   }
 
-  void TryStartHandlerWorker()
+  void TryStartHandlerWorker(ReadBurst burst = null)
   {
     while (!Lifetime.IsCancellationRequested)
     {
@@ -140,7 +141,10 @@ public sealed partial class SocketPeer
 
       if (Interlocked.CompareExchange(ref ActiveHandlerWorkers, active + 1, active) == active)
       {
-        ThreadPool.UnsafeQueueUserWorkItem(HandlerWork ??= new HandlerWorkItem(this), preferLocal: false);
+        if (burst != null && active == 0)
+          burst.StartHandler();
+        else
+          ThreadPool.UnsafeQueueUserWorkItem(HandlerWork ??= new HandlerWorkItem(this), preferLocal: false);
         return;
       }
     }

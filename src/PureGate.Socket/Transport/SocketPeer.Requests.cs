@@ -161,7 +161,7 @@ public sealed partial class SocketPeer
 
   void DispatchResponse(SocketFrame frame)
   {
-    // The reader looked the request up a moment ago, on this same thread (see PoolResponsePayload).
+    // The single reader already looked up the request (see PoolResponsePayload).
     var pending = LookedUpId == frame.MessageId ? LookedUp : null;
     LookedUp = null;
     if (pending is null && !PendingRequests.TryGetValue(frame.MessageId, out pending))

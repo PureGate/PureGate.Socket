@@ -13,7 +13,7 @@ public sealed partial class SocketPeer
   {
     ManualResetValueTaskSourceCore<SocketRequestResult> Source;
     long ArmedMessageId;
-    bool Direct;
+    public bool Direct { get; private set; }
 
     // The requester deserializes the response and keeps no bytes, so its payload may be pooled. Set
     // before the request is registered, so the read loop sees the value for this request.
