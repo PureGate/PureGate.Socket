@@ -5,7 +5,7 @@ using PureGate.Socket.Serialization;
 
 namespace PureGate.Socket.Protocol;
 
-// Not sealed only for DescriptorResponse, so that replies that carry no descriptors pay nothing for them.
+// Only replies carrying descriptors or owning their buffer need additional state.
 public class SocketResponse
 {
   ReadOnlyMemory<byte> PayloadValue = ReadOnlyMemory<byte>.Empty;
@@ -35,6 +35,26 @@ public class SocketResponse
   {
     return new SocketResponse { Succeeded = true };
   }
+
+  /// <summary>
+  /// Transfers ownership of the first <paramref name="length"/> bytes of a buffer for one reply.
+  /// Return the response from one handler only. The transport disposes the owner once it has
+  /// sent or copied the bytes, including when a write fails. The caller must stop using the buffer.
+  /// </summary>
+  public static SocketResponse SuccessOwned(IMemoryOwner<byte> owner, int length)
+  {
+    ArgumentNullException.ThrowIfNull(owner);
+    return new OwnedResponse(owner) { Succeeded = true, Payload = owner.Memory[..length] };
+  }
+
+  sealed class OwnedResponse(IMemoryOwner<byte> owner) : SocketResponse
+  {
+    IMemoryOwner<byte> Owner = owner;
+
+    public IMemoryOwner<byte> Take() => Interlocked.Exchange(ref Owner, null);
+  }
+
+  internal IMemoryOwner<byte> TakeOwner() => (this as OwnedResponse)?.Take();
 
   // The value is serialized when the response is sent, so it must not change after the handler returns.
   public static SocketResponse Success<T>(ISocketMessageCodec codec, T payload)

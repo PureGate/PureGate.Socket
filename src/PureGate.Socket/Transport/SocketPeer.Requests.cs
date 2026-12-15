@@ -63,6 +63,7 @@ public sealed partial class SocketPeer
           return;
       }
 
+      using var owner = response.TakeOwner();
       // A typed response is serialized here, straight into a pooled buffer. A value the codec cannot
       // serialize fails the request like a handler exception would.
       ReadOnlyMemory<byte> payload;
@@ -284,7 +285,13 @@ public sealed partial class SocketPeer
             ?? SocketResponse.Failed(SocketProtocolError.UnsupportedOperation, "Request was not handled.");
         response = RefuseDescriptorReply(response);
         // Cached and possibly sent more than once, so its bytes are fixed now.
-        _ = response.Payload;
+        if (response.TakeOwner() is { } owner)
+        {
+          using (owner)
+            response = new SocketResponse { Succeeded = true, Payload = response.Payload.ToArray() };
+        }
+        else
+          _ = response.Payload;
         candidate.TrySetResult(response);
         return response;
       }
@@ -320,6 +327,7 @@ public sealed partial class SocketPeer
       var response = await Handler.HandleRequestAsync(this, request, cancellationToken)
           ?? SocketResponse.Failed(SocketProtocolError.UnsupportedOperation, "Request was not handled.");
       response = RefuseDescriptorReply(response);
+      using var owner = response.TakeOwner();
       return new SocketBatchResult(
           item.Id,
           response.Succeeded,

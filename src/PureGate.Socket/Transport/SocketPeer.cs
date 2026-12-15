@@ -78,13 +78,8 @@ public sealed partial class SocketPeer : IAsyncDisposable
     Reader = reader ?? throw new ArgumentNullException(nameof(reader));
     Reader.MaxFrameSizeBytes = Options.MaxFrameSizeBytes;
     Reader.PoolPayload = PoolResponsePayload;
-    if (Options.OptimizeLocalRequests && Options.StreamFilter == NoSocketStreamFilter.Shared &&
-        Options.Observer == NoSocketObserver.Shared && stream is NetworkStream network &&
-        RemoteEndPoint is System.Net.IPEndPoint remote && System.Net.IPAddress.IsLoopback(remote.Address))
-    {
-      LocalSocket = network.Socket;
-      Accepting = accepted;
-    }
+    LocalSocket = Reader.LocalSocket;
+    Accepting = accepted;
     Writer = new SocketFrameWriter(
         stream,
         Options.MaxFrameSizeBytes,
@@ -156,12 +151,20 @@ public sealed partial class SocketPeer : IAsyncDisposable
       throw new ArgumentException("A connected TCP or Unix domain stream socket is required.", parameterName);
   }
 
+  internal static bool OptimizeLocal(SocketFabricOptions options, System.Net.IPAddress address) =>
+      options.OptimizeLocalRequests && options.StreamFilter == NoSocketStreamFilter.Shared &&
+      options.Observer == NoSocketObserver.Shared && System.Net.IPAddress.IsLoopback(address);
+
   internal static SocketFrameReader CreateReader(Stream stream, SocketFabricOptions options)
   {
     // Created for the handshake, so it starts with the pre-authentication frame limit.
-    return new SocketFrameReader(
+    var reader = new SocketFrameReader(
         stream,
         options.MaxHandshakeFrameBytes,
         options.PayloadCompression);
+    if (options.OptimizeLocalRequests && stream is NetworkStream network &&
+        network.Socket.RemoteEndPoint is System.Net.IPEndPoint remote && OptimizeLocal(options, remote.Address))
+      reader.LocalSocket = network.Socket;
+    return reader;
   }
 }

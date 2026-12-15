@@ -29,7 +29,8 @@ public sealed class SocketFabricOptions
   /// <summary>
   /// Optimize bursts of short requests over plain loopback TCP. A dedicated synchronous caller can
   /// read its own replies. A listener can temporarily serve requests on a bounded set of dedicated
-  /// threads. Both may poll briefly before sleeping when few connections are active. Off by default.
+  /// threads. Both may poll briefly before sleeping when few connections are active. On Linux
+  /// up to 64 pending local reads share a readiness thread. Other reads use the runtime. Off by default.
   /// </summary>
   public bool OptimizeLocalRequests { get; init; }
 

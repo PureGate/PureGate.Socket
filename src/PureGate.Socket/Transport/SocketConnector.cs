@@ -175,7 +175,7 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
   }
 
   // cancellationToken must end: when a connect gets no answer, the addresses are tried again until it does.
-  static async ValueTask<TcpClient> ConnectTcpAsync(EndPoint endpoint, int socketBufferBytes, CancellationToken cancellationToken)
+  async ValueTask<TcpClient> ConnectTcpAsync(EndPoint endpoint, int socketBufferBytes, CancellationToken cancellationToken)
   {
     IPAddress[] addresses;
     int port;
@@ -207,7 +207,11 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
         var retriedHere = DisableSynRetransmissions(client.Client);
         try
         {
-          await client.ConnectAsync(new IPEndPoint(address, port), cancellationToken);
+          var target = new IPEndPoint(address, port);
+          if (OperatingSystem.IsLinux() && SocketPeer.OptimizeLocal(Options, address))
+            await ConnectLocalAsync(client.Client, target, cancellationToken);
+          else
+            await client.ConnectAsync(target, cancellationToken);
           return client;
         }
         catch (SocketException ex)
@@ -232,6 +236,30 @@ public sealed class SocketConnector(SocketFabricOptions options, UnixPeerAuthent
       // the timeout sooner, this pause keeps the rounds from opening sockets non-stop.
       await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
     }
+  }
+
+  // Keep the socket off the runtime event loop from the very first operation.
+  // Nonblocking connect still observes the handshake deadline if the backlog fills.
+  static async ValueTask ConnectLocalAsync(System.Net.Sockets.Socket socket, IPEndPoint target, CancellationToken cancellationToken)
+  {
+    cancellationToken.ThrowIfCancellationRequested();
+    socket.Blocking = false;
+    try
+    {
+      socket.Connect(target);
+    }
+    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
+    {
+      if (!socket.Poll(0, SelectMode.SelectWrite))
+        await LinuxUnixSocket.WaitWritableAsync(socket.SafeHandle, cancellationToken).ConfigureAwait(false);
+      cancellationToken.ThrowIfCancellationRequested();
+      var error = (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
+      if (error != 0)
+        throw new SocketException(error);
+      if (!socket.Connected)
+        throw new SocketException((int)SocketError.NotConnected);
+    }
+    socket.Blocking = true;
   }
 
   // SIO_TCP_INITIAL_RTO: keep the default first timeout (0xFFFF), no SYN retransmissions (0xFE).

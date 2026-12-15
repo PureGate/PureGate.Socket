@@ -97,7 +97,9 @@ public sealed partial class SocketPeer
   // not the first, lets a large transfer take as long as it needs while it keeps making progress.
   void PruneExpiredChunks()
   {
-    if (IncomingChunks.IsEmpty)
+    // Every incomplete message holds at least one nonempty chunk between frames.
+    // Avoid acquiring all dictionary locks on the ordinary, unchunked path.
+    if (IncomingChunkBytes == 0)
       return;
 
     var now = DateTimeOffset.UtcNow;

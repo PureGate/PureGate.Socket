@@ -30,6 +30,9 @@ sealed class SocketFrameReader(
   // by metrics.
   internal long BytesRead;
 
+  // Set only for opted-in plain TCP loopback connections.
+  internal System.Net.Sockets.Socket LocalSocket { get; set; }
+
   // A read can bring part or all of the following frame. Never wait for new socket data
   // before giving the pipe a chance to deliver those bytes.
   internal bool Buffered { get; private set; }
@@ -39,11 +42,18 @@ sealed class SocketFrameReader(
   internal Func<SocketFrame, bool> PoolPayload { get; set; }
 
   [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-  public async ValueTask<SocketFrame> ReadAsync(CancellationToken cancellationToken)
+  public async ValueTask<SocketFrame> ReadAsync(CancellationToken cancellationToken, bool socketReady = false)
   {
     var readHint = 0;
     while (true)
     {
+      // A pending NetworkStream read can leave this socket on the runtime event
+      // loop for every subsequent burst. Wait for the first bytes separately. A
+      // burst already checked readiness, and the pipe may hold another frame.
+      if (!socketReady && !Buffered && OperatingSystem.IsLinux() && LocalSocket is { } socket &&
+          !socket.Poll(0, System.Net.Sockets.SelectMode.SelectRead))
+        await LinuxUnixSocket.WaitReadableAsync(socket.SafeHandle, cancellationToken).ConfigureAwait(false);
+
       // Once a frame's length is known, ask the pipe for more of it per read, so a large frame arrives in a
       // few big reads instead of many small ones. The hint grows with what has actually arrived (at most
       // twice the buffered bytes plus 4 KB), so a peer that only announces a large frame cannot make this
@@ -68,6 +78,8 @@ sealed class SocketFrameReader(
       }
 
       Reader.AdvanceTo(buffer.Start, buffer.End);
+      Buffered = false;
+      socketReady = false;
       readHint = required <= 0
           ? 0
           : (int)Math.Min(required, buffer.Length * 2L + MinimumReadHint);

@@ -42,6 +42,20 @@ public sealed partial class SocketPeer
         idempotencyKey, cancellationToken, synchronous: true));
   }
 
+  /// <summary>
+  /// Sends an already encoded slice using the configured request timeout and waits for its response.
+  /// The caller owns the array and must keep it unchanged until this call returns or throws.
+  /// </summary>
+  public SocketRequestResult RequestBuffer(
+      string service,
+      string operation,
+      ArraySegment<byte> payload,
+      CancellationToken cancellationToken = default)
+  {
+    return WaitForRequest(RequestPayloadAsync(service, operation, SocketPayload.Wrap(payload.Array, payload.Offset, payload.Count),
+        Options.RequestTimeout, idempotencyKey: null, cancellationToken, synchronous: true));
+  }
+
   // A ValueTask backed by a pooled source cannot be synchronously consumed until it completes.
   static SocketRequestResult WaitForRequest(ValueTask<SocketRequestResult> request) =>
       request.IsCompleted ? request.GetAwaiter().GetResult() : request.AsTask().GetAwaiter().GetResult();

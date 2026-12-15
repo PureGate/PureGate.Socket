@@ -165,20 +165,30 @@ public sealed partial class SocketPeer
       if (peer.Reader.Buffered)
         return true;
       var socket = peer.LocalSocket;
-      if (misses < 2 && Volatile.Read(ref ActiveCount) <= PollLimit)
+      if (Volatile.Read(ref ActiveCount) > PollLimit)
+        return socket.Poll(microseconds, SelectMode.SelectRead);
+      if (misses >= 2)
       {
-        var end = Stopwatch.GetTimestamp() + PollTicks;
-        do
-        {
-          if (socket.Available != 0)
-          {
-            misses = 0;
-            return true;
-          }
-          Thread.SpinWait(1);
-        } while (Stopwatch.GetTimestamp() < end);
-        ++misses;
+        // A slow pair of requests needn't disable polling for the rest of the burst.
+        // Only a short kernel wait re-arms the next call. Never spin again on this one.
+        var start = Stopwatch.GetTimestamp();
+        var ready = socket.Poll(microseconds, SelectMode.SelectRead);
+        if (ready && Stopwatch.GetTimestamp() - start < PollTicks)
+          misses = 0;
+        return ready;
       }
+
+      var end = Stopwatch.GetTimestamp() + PollTicks;
+      do
+      {
+        if (socket.Available != 0)
+        {
+          misses = 0;
+          return true;
+        }
+        Thread.SpinWait(1);
+      } while (Stopwatch.GetTimestamp() < end);
+      ++misses;
       return socket.Poll(microseconds, SelectMode.SelectRead);
     }
 
@@ -247,7 +257,7 @@ public sealed partial class SocketPeer
 
     bool ReadOne(SocketMessageKind kind)
     {
-      var read = peer.Reader.ReadAsync(peer.Lifetime.Token);
+      var read = peer.Reader.ReadAsync(peer.Lifetime.Token, socketReady: true);
       if (!read.IsCompletedSuccessfully)
       {
         Return(Reading, read);
