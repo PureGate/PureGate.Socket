@@ -8,6 +8,40 @@ class SocketFrame
 {
   SocketPayload PayloadValue;
 
+  // One incoming and one outgoing header per thread. Rent removes the slot before
+  // any callbacks can run. Suspended and overlapping operations own distinct frames.
+  [ThreadStatic] static SocketFrame incoming;
+  [ThreadStatic] static SocketFrame outgoing;
+
+  internal static SocketFrame RentIncoming() => Rent(ref incoming);
+  internal static SocketFrame RentOutgoing() => Rent(ref outgoing);
+
+  static SocketFrame Rent(ref SocketFrame slot)
+  {
+    var frame = slot;
+    slot = null;
+    return frame ?? new SocketFrame();
+  }
+
+  // The reader has released the payload and budget. Outgoing frames only borrow
+  // their payload, which the caller remains responsible for releasing.
+  internal void ReturnIncoming() => Return(ref incoming);
+  internal void ReturnOutgoing() => Return(ref outgoing);
+
+  void Return(ref SocketFrame slot)
+  {
+    if (this is DescriptorFrame || slot != null)
+      return;
+    PayloadValue = default;
+    MessageId = ReservedBytes = 0;
+    Kind = OriginalKind = default;
+    Value = Flags = DeadlineMs = ChunkIndex = ChunkCount = TotalPayloadLength = 0;
+    Service = Operation = IdempotencyKey = string.Empty;
+    Ok = WriteStarted = false;
+    ErrorCode = ErrorMessage = null;
+    slot = this;
+  }
+
   public long MessageId { get; set; }
   public SocketMessageKind Kind { get; set; }
   public SocketMessageKind OriginalKind { get; set; }

@@ -20,9 +20,11 @@ public sealed partial class SocketPeer
           break;
 
         var startBurst = LocalSocket != null && CanStartBurst(frame);
+        // Dispatch can release the frame immediately, even on a different worker.
+        var messageId = frame.MessageId;
         ProcessFrame(frame);
         if (startBurst && !Lifetime.IsCancellationRequested && !Reader.Buffered)
-          pending = await RunBurstAsync(frame.MessageId);
+          pending = await RunBurstAsync(messageId);
       }
     }
     catch (Exception ex) when (ex is not OperationCanceledException)

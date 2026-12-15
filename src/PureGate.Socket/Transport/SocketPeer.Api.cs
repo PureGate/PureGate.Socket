@@ -144,13 +144,11 @@ public sealed partial class SocketPeer
       bool pooledResponse = false,
       bool synchronous = false)
   {
-    var frame = new SocketFrame
-    {
-      Kind = SocketMessageKind.Request,
-      Service = service ?? string.Empty,
-      Operation = operation ?? string.Empty,
-      IdempotencyKey = idempotencyKey ?? string.Empty
-    };
+    var frame = SocketFrame.RentOutgoing();
+    frame.Kind = SocketMessageKind.Request;
+    frame.Service = service ?? string.Empty;
+    frame.Operation = operation ?? string.Empty;
+    frame.IdempotencyKey = idempotencyKey ?? string.Empty;
     frame.SetPayload(payload);
 
     // A synchronous caller may own a UI context or single-thread scheduler. A suspended write must
@@ -159,8 +157,13 @@ public sealed partial class SocketPeer
       return RequestOnPoolAsync(frame, timeout, cancellationToken, pooledResponse);
 
     // Keep Task's cooperative blocking on pool threads. Only a dedicated caller waits on the reply itself.
-    return RequestFrameAsync(frame, timeout, cancellationToken, pooledResponse,
+    var request = RequestFrameAsync(frame, timeout, cancellationToken, pooledResponse,
         synchronous && !Thread.CurrentThread.IsThreadPoolThread);
+    // A suspended request can still be writing or reporting its metrics.
+    // Only reuse the header when all work on it has completed.
+    if (request.IsCompleted)
+      frame.ReturnOutgoing();
+    return request;
   }
 
   ValueTask<SocketRequestResult> RequestOnPoolAsync(SocketFrame frame, TimeSpan timeout, CancellationToken token, bool pooledResponse) =>
@@ -213,25 +216,35 @@ public sealed partial class SocketPeer
     var consumed = false;
     var sentTicks = Environment.TickCount64;
     var effectiveTimeout = EffectiveTimeout(timeout);
-    var requestTimeout = RentRequestCancellation();
+    CancellationTokenSource requestTimeout = null;
     // No deadline: the request waits for its response until its cancellation token or the connection ends it.
     if (effectiveTimeout != Timeout.InfiniteTimeSpan)
+    {
+      requestTimeout = RentRequestCancellation();
       requestTimeout.CancelAfter(effectiveTimeout);
+    }
     CancellationTokenSource writeCancellation = null;
     CancellationTokenRegistration timeoutRegistration = default;
     CancellationTokenRegistration cancellationRegistration = default;
-    var writeToken = cancellationToken.CanBeCanceled
-        ? (writeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestTimeout.Token, Lifetime.Token)).Token
-        : requestTimeout.Token;
+    var writeToken = requestTimeout?.Token ?? Lifetime.Token;
+    if (cancellationToken.CanBeCanceled)
+    {
+      writeCancellation = requestTimeout is null
+          ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime.Token)
+          : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestTimeout.Token, Lifetime.Token);
+      writeToken = writeCancellation.Token;
+    }
 
+    var inSlot = direct && Interlocked.CompareExchange(ref directPending, pending, null) is null;
     try
     {
-      if (!PendingRequests.TryAdd(messageId, pending))
+      if (!inSlot && !PendingRequests.TryAdd(messageId, pending))
         throw new InvalidOperationException("Could not register socket request.");
 
-      timeoutRegistration = requestTimeout.Token.UnsafeRegister(
-          static state => ((PendingRequest)state).TrySetTimeout(),
-          pending);
+      if (requestTimeout != null)
+        timeoutRegistration = requestTimeout.Token.UnsafeRegister(
+            static state => ((PendingRequest)state).TrySetTimeout(),
+            pending);
       if (cancellationToken.CanBeCanceled)
       {
         cancellationRegistration = cancellationToken.UnsafeRegister(
@@ -279,7 +292,7 @@ public sealed partial class SocketPeer
 
       return result;
     }
-    catch (OperationCanceledException) when (requestTimeout.IsCancellationRequested)
+    catch (OperationCanceledException) when (requestTimeout?.IsCancellationRequested == true)
     {
       var result = cancellationToken.IsCancellationRequested
           ? new SocketRequestResult
@@ -333,7 +346,10 @@ public sealed partial class SocketPeer
       cancellationRegistration.Dispose();
       writeCancellation?.Dispose();
       ReturnRequestCancellation(requestTimeout);
-      PendingRequests.TryRemove(messageId, out _);
+      if (inSlot)
+        Volatile.Write(ref directPending, null);
+      else
+        PendingRequests.TryRemove(messageId, out _);
       ReleaseInFlight();
       ReturnPendingRequest(pending, consumed);
     }

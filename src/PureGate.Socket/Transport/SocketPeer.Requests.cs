@@ -80,19 +80,19 @@ public sealed partial class SocketPeer
 
       SocketMetrics.ServerRequestCompleted(frame.Service, frame.Operation, metricsStarted, response.Succeeded ? null : response.ErrorCode);
       ObserveRequestCompleted(frame, response);
+      var reply = SocketFrame.RentOutgoing();
       try
       {
-        await WriteFrameAsync(new SocketFrame
-        {
-          MessageId = frame.MessageId,
-          Kind = SocketMessageKind.Response,
-          Ok = response.Succeeded,
-          ErrorCode = response.ErrorCode,
-          ErrorMessage = response.ErrorMessage
-        }, payload, Lifetime.Token);
+        reply.MessageId = frame.MessageId;
+        reply.Kind = SocketMessageKind.Response;
+        reply.Ok = response.Succeeded;
+        reply.ErrorCode = response.ErrorCode;
+        reply.ErrorMessage = response.ErrorMessage;
+        await WriteFrameAsync(reply, payload, Lifetime.Token);
       }
       finally
       {
+        reply.ReturnOutgoing();
         owned.Dispose();
       }
     }
@@ -165,7 +165,7 @@ public sealed partial class SocketPeer
     // The single reader already looked up the request (see PoolResponsePayload).
     var pending = LookedUpId == frame.MessageId ? LookedUp : null;
     LookedUp = null;
-    if (pending is null && !PendingRequests.TryGetValue(frame.MessageId, out pending))
+    if (pending is null && !TryFindPending(frame.MessageId, out pending))
       return;
 
     if (frame is DescriptorFrame { ReceivedDescriptors: { } descriptors } descriptorFrame)
@@ -207,7 +207,7 @@ public sealed partial class SocketPeer
 
   bool PoolResponsePayload(SocketFrame frame)
   {
-    if (!PendingRequests.TryGetValue(frame.MessageId, out var pending))
+    if (!TryFindPending(frame.MessageId, out var pending))
       return false;
 
     LookedUpId = frame.MessageId;

@@ -164,20 +164,19 @@ sealed class SocketFrameWriter(
     if (string.IsNullOrEmpty(frame.Service) && string.IsNullOrEmpty(frame.Operation))
       return default;
 
+    // A reference carries only the id. Its names were validated when defined.
+    if (Methods is not null && allowDefinition && Methods.TryGetValue((frame.Service, frame.Operation), out var id))
+      return new MethodPlan(true, (ulong)id << 1, false, 0, 0, id);
+
     var serviceBytes = SocketWire.Utf8Length(frame.Service);
     var operationBytes = SocketWire.Utf8Length(frame.Operation);
     if (serviceBytes > SocketWire.MaxMethodNameBytes || operationBytes > SocketWire.MaxMethodNameBytes)
       throw new SocketProtocolException(SocketProtocolError.PayloadTooLarge, $"Service and operation names are limited to {SocketWire.MaxMethodNameBytes} bytes.");
 
-    if (Methods is not null && allowDefinition)
+    if (Methods is not null && allowDefinition && Methods.Count < SocketWire.MaxMethods)
     {
-      if (Methods.TryGetValue((frame.Service, frame.Operation), out var id))
-        return new MethodPlan(true, (ulong)id << 1, false, 0, 0, id);
-      if (Methods.Count < SocketWire.MaxMethods)
-      {
-        var next = Methods.Count + 1;
-        return new MethodPlan(true, ((ulong)next << 1) | 1, true, serviceBytes, operationBytes, next);
-      }
+      var next = Methods.Count + 1;
+      return new MethodPlan(true, ((ulong)next << 1) | 1, true, serviceBytes, operationBytes, next);
     }
 
     return new MethodPlan(true, 0, false, serviceBytes, operationBytes, 0);

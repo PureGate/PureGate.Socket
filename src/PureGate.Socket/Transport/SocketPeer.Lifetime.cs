@@ -42,15 +42,11 @@ public sealed partial class SocketPeer
     foreach (var active in ActiveRequests.Values)
       active.Source.Cancel();
     ActiveRequests.Clear();
+    var direct = Volatile.Read(ref directPending);
+    if (direct != null)
+      direct.TrySetClosed(direct.MessageId);
     foreach (var (messageId, pending) in PendingRequests)
-    {
-      pending.TrySetResult(messageId, new SocketRequestResult
-      {
-        Succeeded = false,
-        ErrorCode = SocketProtocolError.ConnectionClosed,
-        ErrorMessage = "Connection closed."
-      });
-    }
+      pending.TrySetClosed(messageId);
     PendingRequests.Clear();
     foreach (var pending in PendingStreams.Values)
     {

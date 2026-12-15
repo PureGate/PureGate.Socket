@@ -60,7 +60,12 @@ public sealed partial class SocketPeer : IAsyncDisposable
   {
     Connection = connection;
     (LocalEndPoint, RemoteEndPoint) = ReadEndPoints(connection);
-    Stream = stream;
+    Reader = reader ?? throw new ArgumentNullException(nameof(reader));
+    // A peer can have separate input and output streams. Share the loopback
+    // wrapper only when it wraps the actual output stream.
+    Stream = Reader.Input is LinuxLoopbackStream local && ReferenceEquals(local.Inner, stream)
+        ? local
+        : stream;
     DescriptorStream = stream as UnixDescriptorStream;
     LocalNodeId = localNodeId ?? string.Empty;
     RemoteNodeId = remoteNodeId ?? string.Empty;
@@ -75,7 +80,6 @@ public sealed partial class SocketPeer : IAsyncDisposable
           SocketProtocolError.Timeout, "The remote stopped reading: a write waited longer than WriteStallTimeout.")).AsTask());
     }
     Handler = handler ?? EmptySocketPeerHandler.Shared;
-    Reader = reader ?? throw new ArgumentNullException(nameof(reader));
     Reader.MaxFrameSizeBytes = Options.MaxFrameSizeBytes;
     Reader.PoolPayload = PoolResponsePayload;
     LocalSocket = Reader.LocalSocket;
@@ -158,13 +162,17 @@ public sealed partial class SocketPeer : IAsyncDisposable
   internal static SocketFrameReader CreateReader(Stream stream, SocketFabricOptions options)
   {
     // Created for the handshake, so it starts with the pre-authentication frame limit.
-    var reader = new SocketFrameReader(
-        stream,
-        options.MaxHandshakeFrameBytes,
-        options.PayloadCompression);
+    System.Net.Sockets.Socket local = null;
     if (options.OptimizeLocalRequests && stream is NetworkStream network &&
         network.Socket.RemoteEndPoint is System.Net.IPEndPoint remote && OptimizeLocal(options, remote.Address))
-      reader.LocalSocket = network.Socket;
-    return reader;
+    {
+      local = network.Socket;
+      if (OperatingSystem.IsLinux() && stream.GetType() == typeof(NetworkStream))
+        stream = new LinuxLoopbackStream(network);
+    }
+    return new SocketFrameReader(stream, options.MaxHandshakeFrameBytes, options.PayloadCompression)
+    {
+      LocalSocket = local
+    };
   }
 }

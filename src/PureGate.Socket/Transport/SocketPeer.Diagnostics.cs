@@ -46,7 +46,7 @@ public sealed partial class SocketPeer
 
       return new SocketPeerDiagnostics(
           Volatile.Read(ref InFlightCount),
-          PendingRequests.Count,
+          PendingRequests.Count + (Volatile.Read(ref directPending) is null ? 0 : 1),
           PendingStreams.Count,
           ActiveRequests.Count,
           OutgoingStreams.Count,

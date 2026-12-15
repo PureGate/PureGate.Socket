@@ -17,6 +17,7 @@ sealed class SocketFrameReader(
 {
   const int MinimumReadHint = 4096;
 
+  internal Stream Input { get; } = stream;
   readonly PipeReader Reader = PipeReader.Create(stream);
   // Set on a connection that offers file descriptors; its frames claim them once both ends agreed.
   readonly UnixDescriptorStream Descriptors = stream as UnixDescriptorStream;
@@ -161,11 +162,11 @@ sealed class SocketFrameReader(
   {
     var reader = new SequenceReader<byte>(body);
     var kind = (SocketMessageKind)ReadByte(ref reader);
-    if (!Enum.IsDefined(kind))
+    if (kind is not (SocketMessageKind.Request or SocketMessageKind.Response) && !Enum.IsDefined(kind))
       throw new SocketProtocolException(SocketProtocolError.ProtocolError, "Unknown frame kind.");
 
     int flags = ReadByte(ref reader);
-    var frame = carriesDescriptors ? new DescriptorFrame() : new SocketFrame();
+    var frame = carriesDescriptors ? new DescriptorFrame() : SocketFrame.RentIncoming();
     frame.Kind = kind;
     frame.MessageId = SocketWire.UnZigZag(ReadVarint(ref reader));
     frame.Ok = (flags & SocketWire.Ok) != 0;

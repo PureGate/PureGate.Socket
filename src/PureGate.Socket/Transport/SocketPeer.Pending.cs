@@ -5,6 +5,19 @@ namespace PureGate.Socket.Transport;
 
 public sealed partial class SocketPeer
 {
+  // A direct request usually has the connection to itself. It publishes the
+  // same armed pending request as the dictionary, in a single per-peer slot.
+  // Concurrent calls can still use the dictionary while this one is in flight.
+  PendingRequest directPending;
+
+  bool TryFindPending(long messageId, out PendingRequest pending)
+  {
+    pending = Volatile.Read(ref directPending);
+    if (pending != null && messageId != 0 && pending.MessageId == messageId)
+      return true;
+    return PendingRequests.TryGetValue(messageId, out pending);
+  }
+
   // Pooled, so one instance serves many requests over its life. A completer (the read loop, the close
   // path) can hold a reference across the moment the instance is returned and re-rented. To make a stale
   // completion impossible, the instance is armed with its request's message ID and completion atomically
@@ -13,7 +26,10 @@ public sealed partial class SocketPeer
   {
     ManualResetValueTaskSourceCore<SocketRequestResult> Source;
     long ArmedMessageId;
-    public bool Direct { get; private set; }
+    public long MessageId => Volatile.Read(ref ArmedMessageId);
+    int callerThreadId;
+    bool completedInline;
+    public bool Direct => callerThreadId != 0;
 
     // The requester deserializes the response and keeps no bytes, so its payload may be pooled. Set
     // before the request is registered, so the read loop sees the value for this request.
@@ -31,7 +47,8 @@ public sealed partial class SocketPeer
 
     public void Arm(long messageId, bool direct)
     {
-      Direct = direct;
+      callerThreadId = direct ? Environment.CurrentManagedThreadId : 0;
+      completedInline = false;
       Source.Reset();
       Volatile.Write(ref ArmedMessageId, messageId);
     }
@@ -41,11 +58,13 @@ public sealed partial class SocketPeer
     // it cannot complete the instance's next request or complete it twice.
     public bool TryDisarm() => Interlocked.Exchange(ref ArmedMessageId, 0) != 0;
 
-    // Only the synchronous requester waits here. Checking and sleeping under the same lock as
-    // publication handles an early reply, including cancellation during the write. A pending
-    // request has exactly one consumer. The read loop signals it without running application code.
+    // A direct call only waits here if it never suspended during the send.
+    // The calling thread can consume its own completion immediately. For all
+    // other completions the lock pairs the status check with the wakeup.
     public SocketRequestResult WaitForReply()
     {
+      if (completedInline)
+        return Source.GetResult(Source.Version);
       lock (this)
       {
         var version = Source.Version;
@@ -60,7 +79,14 @@ public sealed partial class SocketPeer
       if (messageId == 0 || Interlocked.CompareExchange(ref ArmedMessageId, 0, messageId) != messageId)
         return false;
 
-      if (Direct)
+      // A caller reading its own reply cannot already be asleep in WaitForReply.
+      // Completions from another thread still publish and signal under the lock.
+      if (Direct && callerThreadId == Environment.CurrentManagedThreadId)
+      {
+        completedInline = true;
+        Source.SetResult(result);
+      }
+      else if (Direct)
       {
         lock (this)
         {
@@ -78,6 +104,16 @@ public sealed partial class SocketPeer
     void TrySetCurrentResult(SocketRequestResult result)
     {
       TrySetResult(Volatile.Read(ref ArmedMessageId), result);
+    }
+
+    public void TrySetClosed(long messageId)
+    {
+      TrySetResult(messageId, new SocketRequestResult
+      {
+        Succeeded = false,
+        ErrorCode = SocketProtocolError.ConnectionClosed,
+        ErrorMessage = "Connection closed."
+      });
     }
 
     public void TrySetTimeout()
