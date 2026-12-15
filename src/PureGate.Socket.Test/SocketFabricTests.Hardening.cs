@@ -281,6 +281,7 @@ public sealed partial class SocketFabricTests
     };
     await using var listener = await StartListenerAsync(serverOptions, new DelegateSocketPeerHandler
     {
+      ScopedRequests = [("soak", "echo"), ("soak", "slow")],
       OnRequest = async (_, request, cancellationToken) =>
       {
         if (request.Operation == "slow")

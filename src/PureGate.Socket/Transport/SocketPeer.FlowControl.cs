@@ -95,13 +95,20 @@ public sealed partial class SocketPeer
 
   internal void SendCreditInBackground(long messageId, long amount)
   {
-    // Grants are capped well below int.MaxValue by the window limits, so this never truncates.
-    SendControl(new SocketFrame
+    var frame = SocketFrame.RentOutgoing();
+    try
     {
-      MessageId = messageId,
-      Kind = SocketMessageKind.Credit,
-      Value = (int)amount
-    });
+      frame.MessageId = messageId;
+      frame.Kind = SocketMessageKind.Credit;
+      // Grants are capped well below int.MaxValue by the window limits, so this never truncates.
+      frame.Value = (int)amount;
+      SendControl(frame);
+    }
+    finally
+    {
+      // SendControl encodes synchronously. Only the encoded bytes wait for a flush.
+      frame.ReturnOutgoing();
+    }
   }
 
   // The handshake's proof (client to server) and ready (server to client) frames carry the sender's

@@ -42,6 +42,9 @@ sealed class SocketFrameReader(
   // requester only deserializes it and never keeps the bytes. Set by the connection.
   internal Func<SocketFrame, bool> PoolPayload { get; set; }
 
+  // A scoped handler can borrow a small request buffer until the peer releases this frame.
+  internal Func<SocketFrame, int, byte[]> BorrowRequestBuffer { get; set; }
+
   [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
   public async ValueTask<SocketFrame> ReadAsync(CancellationToken cancellationToken, bool socketReady = false)
   {
@@ -193,6 +196,14 @@ sealed class SocketFrameReader(
       frame.ChunkIndex = ReadInt32(ref reader);
       frame.ChunkCount = ReadInt32(ref reader);
       frame.TotalPayloadLength = ReadInt32(ref reader);
+    }
+
+    if (kind == SocketMessageKind.Request && alias is null && !carriesDescriptors && !frame.IsCompressed &&
+        BorrowRequestBuffer?.Invoke(frame, checked((int)reader.Remaining)) is { } buffer)
+    {
+      reader.UnreadSequence.CopyTo(buffer);
+      frame.SetPayload(SocketPayload.Wrap(buffer, (int)reader.Remaining));
+      return FinishFrame(frame);
     }
 
     var pooled = kind == SocketMessageKind.Response && alias is null && PoolPayload?.Invoke(frame) == true;

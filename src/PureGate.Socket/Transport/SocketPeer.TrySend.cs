@@ -110,7 +110,7 @@ public sealed partial class SocketPeer
             throw new SocketProtocolException(SocketProtocolError.PayloadTooLarge, "An event sent without waiting must fit in one frame.");
           frame.WriteStarted = true;
           sent = true;
-          flush = CommitLocked(before);
+          flush = CommitLocked(before, inline: false);
         }
       }
     }

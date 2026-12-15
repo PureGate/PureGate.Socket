@@ -117,6 +117,25 @@ Messages are JSON by default. Use `RawSocketMessageCodec` to send bytes as they 
 
 ## Guide
 
+### Scoped requests
+
+For frequent small requests, a handler can opt in by implementing this property on `ISocketPeerHandler`.
+
+```csharp
+public IReadOnlyList<(string Service, string Operation)> ScopedRequests { get; } =
+    [("greeter", "hello")];
+```
+
+For these operations, finish using the request, its payload and the cancellation token before
+`HandleRequestAsync` completes. Dispose cancellation registrations and copy any data you want to keep.
+You can return the incoming bytes as the reply. For an owned buffer, return
+`request.SuccessOwned(owner, length)` once and let the transport dispose the owner after the write.
+
+Each connection can reuse one request at a time and retain up to 4 KiB of input buffer. Overlapping
+calls still run concurrently. Larger requests, streams, batches, compressed or chunked requests,
+idempotent calls, file descriptors and custom authorizers keep their usual handling. The wire format
+is unchanged.
+
 ### Synchronous requests
 
 If you have a `SocketPeer` and a dedicated calling thread, `Request` waits for the reply on that thread.

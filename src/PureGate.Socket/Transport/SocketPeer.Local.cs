@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.Sockets;
 using PureGate.Socket.Framing;
+using PureGate.Socket.Linux;
 using PureGate.Socket.Protocol;
 
 namespace PureGate.Socket.Transport;
@@ -158,10 +159,14 @@ public sealed partial class SocketPeer
         Returned.TrySetResult(pending);
     }
 
+    bool HandlersBusy => Volatile.Read(ref peer.ActiveHandlerWorkers) != 0 ||
+        Volatile.Read(ref peer.ActiveLaneWorkers) != 0;
+
     // Poll only for a short response on an otherwise lightly loaded process. Stop
     // spinning when the connection repeatedly takes longer. Poll waits in the kernel.
-    bool Ready(int microseconds)
+    bool Ready(int microseconds, out LinuxLoopbackStream polling)
     {
+      polling = null;
       if (peer.Reader.Buffered)
         return true;
       var socket = peer.LocalSocket;
@@ -176,6 +181,14 @@ public sealed partial class SocketPeer
         if (ready && Stopwatch.GetTimestamp() - start < PollTicks)
           misses = 0;
         return ready;
+      }
+
+      // Let the pipe's first recv both check readiness and take the bytes. If a
+      // handler is still running, wait for data before checking it again in Serve.
+      if (peer.Reader.Input is LinuxLoopbackStream local && (!peer.Accepting || !HandlersBusy))
+      {
+        polling = local;
+        return true;
       }
 
       var end = Stopwatch.GetTimestamp() + PollTicks;
@@ -201,9 +214,10 @@ public sealed partial class SocketPeer
         return;
       try
       {
-        while (!request.Task.IsCompleted && Volatile.Read(ref peer.InFlightCount) == 1 && Ready(1000))
+        const int wait = 1000;
+        while (!request.Task.IsCompleted && Volatile.Read(ref peer.InFlightCount) == 1 && Ready(wait, out var polling))
         {
-          if (!ReadOne(SocketMessageKind.Response))
+          if (!ReadOne(SocketMessageKind.Response, polling, wait))
             return;
         }
         if (!request.Task.IsCompleted || peer.Reader.Buffered || peer.Lifetime.IsCancellationRequested ||
@@ -237,10 +251,10 @@ public sealed partial class SocketPeer
       {
         // A handler may have yielded and still finish before the next request. Check for
         // overlap when data arrives, so short async handlers do not churn dedicated threads.
-        while (!peer.Lifetime.IsCancellationRequested && Ready(4000))
+        const int wait = 4000;
+        while (!peer.Lifetime.IsCancellationRequested && Ready(wait, out var polling))
         {
-          if (Volatile.Read(ref peer.ActiveHandlerWorkers) != 0 ||
-              Volatile.Read(ref peer.ActiveLaneWorkers) != 0 || !ReadOne(SocketMessageKind.Request))
+          if (HandlersBusy || !ReadOne(SocketMessageKind.Request, polling, wait))
             break;
         }
       }
@@ -255,14 +269,17 @@ public sealed partial class SocketPeer
       }
     }
 
-    bool ReadOne(SocketMessageKind kind)
+    bool ReadOne(SocketMessageKind kind, LinuxLoopbackStream polling, int microseconds)
     {
+      polling?.PollNextRead(PollTicks, microseconds);
       var read = peer.Reader.ReadAsync(peer.Lifetime.Token, socketReady: true);
       if (!read.IsCompletedSuccessfully)
       {
         Return(Reading, read);
         return false;
       }
+      if (polling != null)
+        misses = polling.SpinExpired ? misses + 1 : 0;
       var frame = read.Result;
       // If the next request is already buffered, let the normal dispatcher schedule both.
       if (frame == null || (frame.Kind != kind && frame.Kind != SocketMessageKind.Credit) ||
@@ -275,13 +292,13 @@ public sealed partial class SocketPeer
       return Volatile.Read(ref state) == Reading;
     }
 
-    // Enter only after the frame is fully decoded and enqueued. The worker keeps
+    // Enter only after the frame is fully decoded and the worker is reserved. The worker keeps
     // its usual concurrency slot and credits. Once it yields, the reader is free.
-    public void StartHandler()
+    public void StartHandler(SocketFrame frame)
     {
       var stamp = Stopwatch.GetTimestamp();
       Volatile.Write(ref state, stamp);
-      _ = peer.RunHandlerWorkerAsync();
+      _ = peer.RunHandlerWorkerAsync(frame);
       Interlocked.CompareExchange(ref state, Reading, stamp);
     }
   }

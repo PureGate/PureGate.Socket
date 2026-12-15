@@ -335,6 +335,44 @@ public sealed partial class SocketFabricTests
     }
   }
 
+  sealed class SendDuringFlush : Observability.ISocketObserver
+  {
+    int events;
+
+    public void FrameSent(SocketPeer peer, SocketMessageKind kind, int payloadBytes)
+    {
+      // The first event is encoded but has not reached the socket yet.
+      if (kind == SocketMessageKind.Event && Interlocked.Increment(ref events) == 1)
+        peer.TrySendEvent("test", "event", new byte[] { 2 });
+    }
+  }
+
+  [Test]
+  public async Task InlineFlushHandsOffAnEventQueuedByTheObserver()
+  {
+    var received = new List<byte>();
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await using var listener = await StartListenerAsync(
+        new SocketFabricOptions { NodeId = "server", EventOrdering = SocketEventOrdering.Sequential },
+        new DelegateSocketPeerHandler
+        {
+          OnEvent = (_, message, _) =>
+          {
+            received.Add(message.Payload.Span[0]);
+            if (received.Count == 2)
+              done.TrySetResult();
+            return ValueTask.CompletedTask;
+          }
+        });
+    await using var peer = await ConnectAsync(listener,
+        new SocketFabricOptions { NodeId = "client", Observer = new SendDuringFlush() });
+    await peer.SendEventAsync("test", "event", new byte[] { 1 });
+    await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert.That(received, Is.EqualTo(new byte[] { 1, 2 }));
+    await WaitUntilAsync(() => peer.Diagnostics.IsIdle, TimeSpan.FromSeconds(5));
+    Assert.That(peer.Diagnostics.IsIdle, Is.True);
+  }
+
   [Test]
   public async Task TrySendEvent_RefusesWhenTheWriteBufferFilledWhileItSerialized()
   {

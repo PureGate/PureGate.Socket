@@ -24,6 +24,15 @@ namespace PureGate.Socket.Handling;
 // is held until its own callback returns, so both wait until the requests time out.
 public interface ISocketPeerHandler
 {
+  /// <summary>
+  /// Ordinary requests for these exact service and operation names may borrow their request,
+  /// payload and cancellation token from the peer. Finish all uses, including cancellation
+  /// registrations, before HandleRequestAsync completes. Copy bytes you need later. You may
+  /// return the payload as the reply. The peer holds it through the write.
+  /// The peer snapshots this list at connection time. The default is empty.
+  /// </summary>
+  IReadOnlyList<(string Service, string Operation)> ScopedRequests => Array.Empty<(string, string)>();
+
   ValueTask OnConnectedAsync(SocketPeer peer, CancellationToken cancellationToken)
   {
     return ValueTask.CompletedTask;

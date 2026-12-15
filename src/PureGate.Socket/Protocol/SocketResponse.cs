@@ -43,15 +43,35 @@ public class SocketResponse
   /// </summary>
   public static SocketResponse SuccessOwned(IMemoryOwner<byte> owner, int length)
   {
-    ArgumentNullException.ThrowIfNull(owner);
-    return new OwnedResponse(owner) { Succeeded = true, Payload = owner.Memory[..length] };
+    return new OwnedResponse().Set(owner, length);
   }
 
-  sealed class OwnedResponse(IMemoryOwner<byte> owner) : SocketResponse
+  internal sealed class OwnedResponse : SocketResponse
   {
-    IMemoryOwner<byte> Owner = owner;
+    IMemoryOwner<byte> Owner;
+
+    public OwnedResponse() => Succeeded = true;
+
+    public SocketResponse Set(IMemoryOwner<byte> owner, int length)
+    {
+      ArgumentNullException.ThrowIfNull(owner);
+      var payload = owner.Memory[..length];
+      if (Owner != null)
+        throw new InvalidOperationException("The request already owns a response.");
+      PayloadValue = payload;
+      Owner = owner;
+      return this;
+    }
 
     public IMemoryOwner<byte> Take() => Interlocked.Exchange(ref Owner, null);
+
+    public void Clear()
+    {
+      PayloadValue = default;
+      // The handler may have thrown after transferring the buffer.
+      if (Owner != null)
+        Take()?.Dispose();
+    }
   }
 
   internal IMemoryOwner<byte> TakeOwner() => (this as OwnedResponse)?.Take();

@@ -82,6 +82,13 @@ public sealed partial class SocketPeer : IAsyncDisposable
     Handler = handler ?? EmptySocketPeerHandler.Shared;
     Reader.MaxFrameSizeBytes = Options.MaxFrameSizeBytes;
     Reader.PoolPayload = PoolResponsePayload;
+    // A custom authorizer may retain its request or token beyond the handler.
+    if (ReferenceEquals(Options.Authorizer, Security.NoSocketAuthorizer.Shared) &&
+        Handler.ScopedRequests is { Count: > 0 } methods)
+    {
+      Scoped = new ScopedRequestSlot(methods.ToArray());
+      Reader.BorrowRequestBuffer = Scoped.TryBorrow;
+    }
     LocalSocket = Reader.LocalSocket;
     Accepting = accepted;
     Writer = new SocketFrameWriter(

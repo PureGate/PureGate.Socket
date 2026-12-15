@@ -1,10 +1,11 @@
 using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using PureGate.Socket.Linux;
 using PureGate.Socket.Serialization;
 
 namespace PureGate.Socket.Protocol;
 
-// Not sealed only for DescriptorRequest, so that requests that carry no descriptors pay nothing for them.
+// Descriptor and scoped requests carry their own extra state.
 public class SocketRequest(
     long messageId,
     string service,
@@ -12,10 +13,10 @@ public class SocketRequest(
     ReadOnlyMemory<byte> payload,
     string idempotencyKey = null)
 {
-  public long MessageId { get; } = messageId;
-  public string Service { get; } = service ?? string.Empty;
-  public string Operation { get; } = operation ?? string.Empty;
-  public ReadOnlyMemory<byte> Payload { get; } = payload;
+  public long MessageId { get; private set; } = messageId;
+  public string Service { get; private set; } = service ?? string.Empty;
+  public string Operation { get; private set; } = operation ?? string.Empty;
+  public ReadOnlyMemory<byte> Payload { get; private set; } = payload;
   public string IdempotencyKey { get; } = idempotencyKey ?? string.Empty;
 
   /// <summary>
@@ -32,6 +33,27 @@ public class SocketRequest(
   /// taken by the time the handler returns are closed.
   /// </summary>
   public SafeFileHandle[] TakeFileDescriptors() => (this as DescriptorRequest)?.Descriptors?.Take() ?? [];
+
+  /// <summary>
+  /// Transfers a buffer for this request's successful reply, with the same ownership rules as
+  /// <see cref="SocketResponse.SuccessOwned"/>. Return it once from this handler. A scoped
+  /// request can reuse the response object, so do not retain it after returning.
+  /// </summary>
+  public SocketResponse SuccessOwned(IMemoryOwner<byte> owner, int length) =>
+      this is Scoped scoped ? scoped.Reply.Set(owner, length) : SocketResponse.SuccessOwned(owner, length);
+
+  internal sealed class Scoped() : SocketRequest(0, null, null, default)
+  {
+    internal readonly SocketResponse.OwnedResponse Reply = new();
+
+    internal void Set(long id, string service, string operation, ReadOnlyMemory<byte> payload)
+    {
+      MessageId = id;
+      Service = service;
+      Operation = operation;
+      Payload = payload;
+    }
+  }
 
   public T ReadPayload<T>(ISocketMessageCodec codec)
   {

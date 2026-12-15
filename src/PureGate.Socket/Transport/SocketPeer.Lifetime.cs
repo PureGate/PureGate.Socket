@@ -39,6 +39,7 @@ public sealed partial class SocketPeer
     DrainHandlerQueue();
     SignalHandlersDrainedIfIdle();
     ReleaseIncomingChunks();
+    Scoped?.Cancel(null);
     foreach (var active in ActiveRequests.Values)
       active.Source.Cancel();
     ActiveRequests.Clear();

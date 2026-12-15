@@ -76,7 +76,7 @@ public sealed partial class SocketPeer
         if (frame is DescriptorFrame { SendDescriptors: not null } descriptorFrame)
           DescriptorStream.QueueSend(offset, descriptorFrame.TakeSendDescriptors());
       }
-      flush = CommitLocked(before);
+      flush = CommitLocked(before, inline: true);
     }
 
     if (oversized is not null)
@@ -103,7 +103,7 @@ public sealed partial class SocketPeer
       var before = Pending.Length;
       if (Writer.Encode(frame, default) is not null)
         return;
-      flush = CommitLocked(before);
+      flush = CommitLocked(before, inline: false);
     }
 
     ObserveFrameSent(frame, frame.PayloadLength);
@@ -147,7 +147,7 @@ public sealed partial class SocketPeer
             headerPart,
             payload.Span.Slice(payloadStart, payloadEnd - payloadStart));
         frame.WriteStarted = true;
-        flush = CommitLocked(before);
+        flush = CommitLocked(before, inline: true);
       }
 
       ObserveFrameSent(SocketMessageKind.Chunk, end - start);
@@ -158,7 +158,7 @@ public sealed partial class SocketPeer
 
   // Under WriteSync, after encoding: counts the new bytes, and returns true when the caller must start the
   // flusher because none is running.
-  bool CommitLocked(long lengthBefore)
+  bool CommitLocked(long lengthBefore, bool inline)
   {
     var added = Pending.Length - lengthBefore;
     if (added <= 0)
@@ -169,6 +169,10 @@ public sealed partial class SocketPeer
       return false;
 
     Flushing = true;
+    // The inline writer already holds the lock. Give it the batch now. A queued
+    // flusher takes its batch when it runs so intervening writes can still join it.
+    if (inline)
+      Pending.MoveTo(FlushBatch);
     return true;
   }
 
@@ -211,39 +215,22 @@ public sealed partial class SocketPeer
   // on in the background, and the caller gets its cancellation.
   async ValueTask FlushAsync(bool inline, CancellationToken cancellationToken = default)
   {
-    var written = 0;
     while (true)
     {
-      TaskCompletionSource idle = null;
-      var handOff = false;
-      var take = false;
-      lock (WriteSync)
+      if (!inline)
       {
-        if (Pending.Length == 0 || WritesClosed)
+        lock (WriteSync)
         {
-          // Nothing left to send: an idle connection keeps no write buffers. The next write rents again.
-          Flushing = false;
-          idle = IdleSignal;
-          IdleSignal = null;
-          Pending.Release();
-        }
-        else if (inline && written > 0)
-        {
-          // Stays the flusher, on the thread pool.
-          handOff = true;
-        }
-        else
-        {
+          if (WritesClosed)
+            return;
           Pending.MoveTo(FlushBatch);
-          take = true;
         }
       }
 
-      if (!take)
+      // An observer can close the peer after the inline writer took its batch.
+      if (Lifetime.IsCancellationRequested)
       {
-        if (handOff)
-          QueueBackgroundFlush();
-        idle?.TrySetResult();
+        FlushBatch.Release();
         return;
       }
 
@@ -276,8 +263,13 @@ public sealed partial class SocketPeer
         return;
       }
 
-      written++;
-      BatchWritten();
+      if (!BatchWritten())
+        return;
+      if (inline)
+      {
+        QueueBackgroundFlush();
+        return;
+      }
     }
   }
 
@@ -294,8 +286,8 @@ public sealed partial class SocketPeer
       return;
     }
 
-    BatchWritten();
-    await BackgroundFlushAsync();
+    if (BatchWritten())
+      await BackgroundFlushAsync();
   }
 
   // A socket write failed: the connection cannot be written any more, and closing it fails everything
@@ -313,25 +305,39 @@ public sealed partial class SocketPeer
     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(exception);
   }
 
-  // Bookkeeping after a batch reached the socket: counts it as flushed, returns its segments to the pool
-  // and wakes writers waiting for room.
-  void BatchWritten()
+  // The flusher owns this batch until it publishes that it is idle. Test for
+  // more work under the accounting lock so a concurrent writer cannot miss us.
+  bool BatchWritten()
   {
+    var written = FlushBatch.Length;
+    FlushBatch.Release();
     TaskCompletionSource room = null;
+    TaskCompletionSource idle = null;
+    bool more;
     lock (WriteSync)
     {
-      // CloseWrites already reset the count.
+      // CloseWrites already reset the count and released Pending.
       if (!WritesClosed)
-        UnflushedBytes -= FlushBatch.Length;
+        UnflushedBytes -= written;
       if (RoomSignal is not null && UnflushedBytes <= WriteHighWaterBytes / 2)
       {
         room = RoomSignal;
         RoomSignal = null;
       }
+
+      more = Pending.Length != 0 && !WritesClosed;
+      if (!more)
+      {
+        Flushing = false;
+        idle = IdleSignal;
+        IdleSignal = null;
+        Pending.Release();
+      }
     }
 
-    FlushBatch.Release();
     room?.TrySetResult();
+    idle?.TrySetResult();
+    return more;
   }
 
   void QueueBackgroundFlush()

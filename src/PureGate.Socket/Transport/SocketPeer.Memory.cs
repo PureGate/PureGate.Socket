@@ -19,6 +19,8 @@ public sealed partial class SocketPeer
   {
     (frame as DescriptorFrame)?.TakeReceivedDescriptors()?.Dispose();
     ReleaseFramePayload(frame);
+    if (Scoped?.Frame == frame)
+      Scoped.Release();
     frame.ReturnIncoming();
   }
 

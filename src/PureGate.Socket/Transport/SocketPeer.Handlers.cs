@@ -32,7 +32,8 @@ public sealed partial class SocketPeer
 
   bool TryEnqueueHandlerFrame(SocketFrame frame, ReadBurst burst)
   {
-    if (Interlocked.Increment(ref QueuedHandlerFrames) > Options.MaxQueuedHandlers)
+    var queued = Interlocked.Increment(ref QueuedHandlerFrames);
+    if (queued > Options.MaxQueuedHandlers)
     {
       Interlocked.Decrement(ref QueuedHandlerFrames);
       return false;
@@ -48,14 +49,25 @@ public sealed partial class SocketPeer
       return true;
     }
 
-    PushHandlerFrame(frame, burst);
+    // The local reader can give its worker the first request directly. The queue
+    // reservation includes lanes, so a count of one rules out older waiting frames.
+    // Claim a normal worker slot before the reader can hand off to another thread.
+    if (burst != null && queued == 1 && frame.Kind == SocketMessageKind.Request &&
+        ConnectedTask.IsCompletedSuccessfully && !Lifetime.IsCancellationRequested &&
+        Interlocked.CompareExchange(ref ActiveHandlerWorkers, 1, 0) == 0)
+    {
+      burst.StartHandler(frame);
+      return true;
+    }
+
+    PushHandlerFrame(frame);
     return true;
   }
 
-  void PushHandlerFrame(SocketFrame frame, ReadBurst burst = null)
+  void PushHandlerFrame(SocketFrame frame)
   {
     HandlerQueue.Enqueue(frame);
-    TryStartHandlerWorker(burst);
+    TryStartHandlerWorker();
   }
 
   (string Service, string Operation) LaneKey(SocketFrame frame)
@@ -131,7 +143,7 @@ public sealed partial class SocketPeer
     public Queue<SocketFrame> Waiting { get; } = new();
   }
 
-  void TryStartHandlerWorker(ReadBurst burst = null)
+  void TryStartHandlerWorker()
   {
     while (!Lifetime.IsCancellationRequested)
     {
@@ -141,16 +153,13 @@ public sealed partial class SocketPeer
 
       if (Interlocked.CompareExchange(ref ActiveHandlerWorkers, active + 1, active) == active)
       {
-        if (burst != null && active == 0)
-          burst.StartHandler();
-        else
-          ThreadPool.UnsafeQueueUserWorkItem(HandlerWork ??= new HandlerWorkItem(this), preferLocal: false);
+        ThreadPool.UnsafeQueueUserWorkItem(HandlerWork ??= new HandlerWorkItem(this), preferLocal: false);
         return;
       }
     }
   }
 
-  async Task RunHandlerWorkerAsync()
+  async Task RunHandlerWorkerAsync(SocketFrame frame = null)
   {
     try
     {
@@ -162,19 +171,17 @@ public sealed partial class SocketPeer
       if (!ConnectedTask.IsCompleted)
         await ConnectedTask;
 
-      while (HandlerQueue.TryDequeue(out var frame))
+      while (frame != null || HandlerQueue.TryDequeue(out frame))
       {
         // The queue slot is free again: hand the sender its credit back. Credits are returned on pickup,
         // not on completion, so they track queue space; MaxConcurrentHandlers bounds what is running.
         Interlocked.Decrement(ref QueuedHandlerFrames);
         ReturnMessageCredit();
         if (Lifetime.IsCancellationRequested)
-        {
           ReleaseFrame(frame);
-          continue;
-        }
-
-        await DispatchHandlerFrameAsync(frame);
+        else
+          await DispatchHandlerFrameAsync(frame);
+        frame = null;
       }
     }
     finally
@@ -233,25 +240,24 @@ public sealed partial class SocketPeer
 
   void DrainHandlerQueue()
   {
-    while (HandlerQueue.TryDequeue(out var frame))
-    {
-      Interlocked.Decrement(ref QueuedHandlerFrames);
-      ReleaseFrame(frame);
-    }
-
+    Drain(HandlerQueue);
     if (LanePools is not null)
     {
       foreach (var pool in LanePools)
+        Drain(pool.Queue);
+    }
+    DrainEventLanes();
+
+    void Drain(ConcurrentQueue<SocketFrame> queue)
+    {
+      while (queue.TryDequeue(out var frame))
       {
-        while (pool.Queue.TryDequeue(out var frame))
-        {
-          Interlocked.Decrement(ref QueuedHandlerFrames);
-          ReleaseFrame(frame);
-        }
+        Interlocked.Decrement(ref QueuedHandlerFrames);
+        // A late frame can have registered its deadline after the peer closed.
+        DropActiveRequest(frame);
+        ReleaseFrame(frame);
       }
     }
-
-    DrainEventLanes();
   }
 
   // Completes once the peer has closed and every callback of its handler has returned: OnConnectedAsync,

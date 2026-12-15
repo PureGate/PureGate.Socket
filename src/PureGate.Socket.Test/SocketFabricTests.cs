@@ -1993,6 +1993,7 @@ public sealed partial class SocketFabricTests
 
   sealed class DelegateSocketPeerHandler : ISocketPeerHandler
   {
+    public IReadOnlyList<(string Service, string Operation)> ScopedRequests { get; init; } = [];
     public Func<SocketPeer, CancellationToken, ValueTask> OnConnect { get; init; }
     public Func<SocketPeer, SocketRequest, CancellationToken, ValueTask<SocketResponse>> OnRequest { get; init; }
     public Func<SocketPeer, SocketStreamRequest, CancellationToken, ValueTask<SocketStreamResponse>> OnStream { get; init; }

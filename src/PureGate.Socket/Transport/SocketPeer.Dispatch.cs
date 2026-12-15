@@ -34,6 +34,10 @@ public sealed partial class SocketPeer
     finally
     {
       await CloseAsync(closeException);
+      // A concurrent close may have drained the queues while we were still
+      // decoding the last frame. No reader can enqueue another one after this.
+      if (Volatile.Read(ref QueuedHandlerFrames) != 0)
+        DrainHandlerQueue();
     }
   }
 
@@ -73,7 +77,7 @@ public sealed partial class SocketPeer
 
   // The async read loop never waits for handlers. A dedicated loopback reader can run a worker
   // itself, but gives up the reader while doing so (ReadBurst.StartHandler). Both paths use the
-  // same queue and credit checks so two peers flooding each other can keep draining their sockets.
+  // same queue limits and credit checks so two peers flooding each other can keep draining their sockets.
   bool Dispatch(SocketFrame frame, ReadBurst burst)
   {
     // The reader let only descriptor requests and their successful replies carry descriptors.
@@ -101,7 +105,7 @@ public sealed partial class SocketPeer
 
         // A request is active from the moment it is read: a Cancel frame that comes while it waits for a
         // handler worker reaches it, and so does its deadline.
-        if (frame.Kind != SocketMessageKind.Event)
+        if (frame.Kind != SocketMessageKind.Event && Scoped?.Frame != frame)
           ActiveRequests[frame.MessageId] = StartActiveRequest(frame);
 
         // Message credits guarantee the queue has room; a full queue means the peer overran its credit.
@@ -209,12 +213,13 @@ public sealed partial class SocketPeer
     });
   }
 
-  // Server-side handler cancellation sources are never pooled and never disposed. The read loop can look
-  // one up just as its request ends; with pooling, that late Cancel either hit a disposed source (faulting
-  // the read loop and closing the connection) or cancelled an unrelated request that reused it. A source
-  // that is simply dropped makes a late Cancel harmless: it only reaches a request that already finished.
+  // Requests in the dictionary keep their own cancellation sources. A read loop can hold
+  // a reference past removal, so those sources are never reset or disposed. The scoped
+  // slot transfers ownership of its source atomically between cancellation and release.
   void CancelActiveRequest(long messageId)
   {
+    if (Scoped?.Cancel(messageId) == true)
+      return;
     if (!ActiveRequests.TryGetValue(messageId, out var active))
       return;
 

@@ -18,14 +18,15 @@ public sealed partial class SocketPeer
   {
     var metricsStarted = SocketMetrics.ServerRequestStarted();
     SocketResponse response;
-    var active = TakeActiveRequest(frame);
+    var slot = Scoped?.Frame == frame ? Scoped : null;
+    var active = slot?.Active ?? TakeActiveRequest(frame);
     var requestTimeout = active.Source;
     try
     {
       try
       {
         ObserveRequestStarted(frame);
-        var request = AcceptsDescriptorReply(frame)
+        var request = slot?.Request ?? (AcceptsDescriptorReply(frame)
             ? SocketRequest.WithFileDescriptors(
                 frame.MessageId,
                 frame.Service,
@@ -37,7 +38,7 @@ public sealed partial class SocketPeer
                 frame.Service,
                 frame.Operation,
                 frame.PayloadMemory,
-                frame.IdempotencyKey);
+                frame.IdempotencyKey));
         response = string.IsNullOrEmpty(request.IdempotencyKey)
             ? await HandleRequestAsync(request, requestTimeout.Token)
             : await HandleIdempotentRequestAsync(request, requestTimeout.Token);
@@ -98,8 +99,14 @@ public sealed partial class SocketPeer
     }
     finally
     {
-      ActiveRequests.TryRemove(frame.MessageId, out _);
-      EndActiveRequest(active);
+      // The scoped slot owns the request until ReleaseFrame, including a failed send.
+      if (slot != null)
+        slot.Request.Reply.Clear();
+      else
+      {
+        ActiveRequests.TryRemove(frame.MessageId, out _);
+        EndActiveRequest(active);
+      }
     }
   }
 

@@ -48,7 +48,7 @@ public sealed partial class SocketPeer
           Volatile.Read(ref InFlightCount),
           PendingRequests.Count + (Volatile.Read(ref directPending) is null ? 0 : 1),
           PendingStreams.Count,
-          ActiveRequests.Count,
+          ActiveRequests.Count + (Scoped?.Frame == null ? 0 : 1),
           OutgoingStreams.Count,
           Volatile.Read(ref QueuedHandlerFrames),
           Volatile.Read(ref ActiveHandlerWorkers),
